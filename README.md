@@ -1,6 +1,15 @@
 # Polymarket 5-Minute BTC Up/Down Paper Predictor
 
-Live paper-trading dashboard for Polymarket `btc-updown-5m-<window_start>` markets. Six quantitative bots feed a walk-forward logistic meta-model. ArbiterBot locks UP or DOWN at 90 seconds elapsed, the locked call stays immutable, and SKIP is reserved for last-resort outages. Live rows are graded against Polymarket’s official resolution when it posts. Results are stored in SQLite.
+Live paper-trading dashboard for Polymarket `btc-updown-5m-<window_start>` markets. Six strike-anchored bots feed ChiefArbiterBot. The arbiter locks UP or DOWN at 90 seconds elapsed, the locked call stays immutable, and SKIP is reserved for last-resort outages. Live rows are graded against Polymarket’s official resolution when it posts. Results are stored in SQLite.
+
+## Team
+
+- **StrikeOracleBot** — Student-t digital settlement probability from strike distance, Garman-Klass plus EWMA volatility, and z30/z60/z90 stability
+- **MicroTrajectoryBot** — intra-window path, multi-horizon drift, EMA alignment, and VWAP distance
+- **SmartMoneyBot** — Polymarket CLOB imbalance, odds drift, and fair-value divergence
+- **CrossVenueFlowBot** — strike-anchored volume flow, CLV, and live multi-exchange lead-lag
+- **VolatilityRegimeBot** — trend versus reversion regime, with trust factors for the arbiter
+- **ChiefArbiterBot** — walk-forward stacked logistic model, holdout calibration, and Brier-skill downweighting
 
 ## Run
 
@@ -15,10 +24,9 @@ The server binds to `0.0.0.0:$PORT`. The desk stays in paper mode and never plac
 ## Data
 
 - Polymarket Gamma and CLOB for the active 5-minute event, odds, and resolution
-- Coinbase, Kraken, Bitstamp, and Binance.US spot feeds, combined into a median price and lead-lag read
-- Walk-forward backtests use real historical candles, Kraken spot at the 90-second lock, and Polymarket prices/resolutions, kept separate from live paper metrics
-- Meta-model probabilities are temperature-scaled on a train-only holdout. All-window accuracy and high-conviction A-tier accuracy are reported separately.
+- Coinbase, Kraken, Bitstamp, and Binance.US spot feeds
+- Walk-forward backtests use real historical candles, Kraken path prices at 30s/60s/90s, and Polymarket prices/resolutions
 
 ## Resolution
 
-These markets settle on Chainlink BTC/USD 60-second TWAP. The desk records exchange open/close prices and grades against Polymarket’s outcome when the market is decided. Spot and official outcomes can disagree on tight windows.
+These markets settle on Chainlink BTC/USD. The desk records exchange prices and grades against Polymarket’s official outcome when the market is decided.

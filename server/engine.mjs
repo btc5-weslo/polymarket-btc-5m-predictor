@@ -32,6 +32,7 @@ import {
   fetchPolymarketEvent,
   fetchPriceHistory,
   fetchSpotAt,
+  fetchWindowPath,
   fetchSpotBook,
   fetchTicker,
   fetchTrades,
@@ -42,7 +43,7 @@ import {
 } from "./feeds.mjs";
 import { brier } from "./indicators.mjs";
 import { arbiterBot, runEnsemble } from "./bots.mjs";
-import { featureVector, trainMetaModel } from "./quant.mjs";
+import { SPECIALIST_IDS, featureVector, predictMeta, skillWeights, trainMetaModel } from "./quant.mjs";
 
 const state = {
   startedAt: Date.now(),
@@ -69,7 +70,7 @@ let loopTimer = null;
 let ticking = false;
 const pathSamples = new Map();
 const OFFICIAL_WAIT_SEC = 480;
-const BACKTEST_RULES = "quant-logistic-72h-spot90-holdout-temp";
+const BACKTEST_RULES = "six-bot-strike-stack-72h-holdout-winner-loo";
 
 function nowSec() {
   return Math.floor(Date.now() / 1000);
@@ -470,23 +471,27 @@ export async function runAutoTune(reason = "manual") {
     const liveStats = getBotStats("live");
     const backStats = getBotStats("backtest");
     const beforeMetrics = evaluateStored("backtest", model) || evaluateStored("live", model);
-    const nextWeights = { ...model.weights };
-    const ids = Object.keys(nextWeights);
+    const skills = {};
     let changed = false;
-    for (const id of ids) {
+    for (const id of SPECIALIST_IDS) {
       const live = liveStats.find((s) => s.bot_id === id);
       const back = backStats.find((s) => s.bot_id === id);
-      const scored = (live?.scored || 0) + (back?.scored || 0);
-      if (!scored) continue;
-      const wins = (live?.wins || 0) + (back?.wins || 0);
-      const acc = wins / scored;
-      const brierAvg = ((live?.brier_sum || 0) + (back?.brier_sum || 0)) / scored;
-      const reward = Math.exp(1.4 * (acc - 0.5) - 0.8 * (brierAvg - 0.25));
-      nextWeights[id] = Math.max(0.06, nextWeights[id] * reward);
+      const scored = (back?.scored || 0) || (live?.scored || 0);
+      const source = back?.scored ? back : live;
+      if (model.meta?.skills && Number.isFinite(model.meta.skills[id])) {
+        skills[id] = model.meta.skills[id];
+        changed = true;
+        continue;
+      }
+      if (!scored || !source) {
+        skills[id] = 0;
+        continue;
+      }
+      const brierAvg = source.brier_sum / source.scored;
+      skills[id] = Math.max(0, 1 - brierAvg / 0.25);
       changed = true;
     }
-    const sum = ids.reduce((a, id) => a + nextWeights[id], 0);
-    for (const id of ids) nextWeights[id] = nextWeights[id] / sum;
+    const nextWeights = skillWeights(skills);
 
     const nextThresholds = { ...model.thresholds, entrySeconds: LOCK_AT_SECONDS };
     const live = computeModeStats("live");
@@ -539,7 +544,8 @@ function snapshotModel() {
           calibratedOn: model.meta.calibratedOn,
           calibration: model.meta.calibration || null,
           temperature: model.meta.temperature ?? null,
-          platt: model.meta.platt || null,
+          skills: model.meta.skills || null,
+          blend: model.meta.blend || null,
         }
       : null,
   };
@@ -668,10 +674,18 @@ export async function runWalkForward({ hours = 72, generations = 1 } = {}) {
         w.fetchError = err.message;
       }
       try {
-        const spot90 = await fetchSpotAt(w.windowStart + LOCK_AT_SECONDS);
-        if (spot90?.price) {
-          w.spot90 = spot90.price;
-          w.spot90Source = spot90.source;
+        const path = await fetchWindowPath(w.windowStart);
+        if (path?.p90) {
+          w.spot90 = path.p90;
+          w.spot90Source = path.source;
+          w.p30 = path.p30;
+          w.p60 = path.p60;
+        } else {
+          const spot90 = await fetchSpotAt(w.windowStart + LOCK_AT_SECONDS);
+          if (spot90?.price) {
+            w.spot90 = spot90.price;
+            w.spot90Source = spot90.source;
+          }
         }
       } catch (err) {
         w.spot90Error = err.message;
@@ -711,6 +725,7 @@ export async function runWalkForward({ hours = 72, generations = 1 } = {}) {
       ...current,
       generation: model.generation + 1,
       meta: metaModel,
+      weights: skillWeights(metaModel?.skills),
     };
     insertTuning({
       mode: "backtest",
@@ -729,6 +744,14 @@ export async function runWalkForward({ hours = 72, generations = 1 } = {}) {
 
     const finalTrain = await simulateWindows(train, current, c1.candles, c5.candles, "train");
     const finalVal = await simulateWindows(validation, current, c1.candles, c5.candles, "validation");
+    const validationBots = specialistMetrics(finalVal);
+    const trainBots = specialistMetrics(finalTrain);
+    const leaveOneOut = await leaveOneBotOut(rawTrain, finalVal);
+    const arbiterBeatsSpecialists = SPECIALIST_IDS.every(
+      (id) =>
+        (validationBots.arbiter?.accuracy ?? 0) + 1e-12 >= (validationBots[id]?.accuracy ?? 1) &&
+        (validationBots.arbiter?.brier ?? 1) <= (validationBots[id]?.brier ?? 0) + 1e-12
+    );
     const genReports = [
       {
         generation: current.generation,
@@ -833,6 +856,12 @@ export async function runWalkForward({ hours = 72, generations = 1 } = {}) {
         lookahead: "features use Kraken spot at t=90s when available and only 1m candles closed by t=90s; logistic coefficients use the first 75% of train and temperature scaling uses the remaining train holdout; validation is never used for fitting",
         calibration: current.meta?.calibration || null,
         temperature: current.meta?.temperature ?? null,
+        blend: current.meta?.blend || null,
+        skills: current.meta?.skills || null,
+        trainBots,
+        validationBots,
+        leaveOneOut,
+        arbiterBeatsSpecialists,
       })
     );
     state.backtest = {
@@ -846,6 +875,55 @@ export async function runWalkForward({ hours = 72, generations = 1 } = {}) {
     state.backtest = { running: false, progress: 0, message: "Backtest failed", error: err.message };
     throw err;
   }
+}
+
+function specialistMetrics(rows) {
+  const out = {};
+  for (const id of [...SPECIALIST_IDS, "arbiter"]) {
+    let wins = 0;
+    let scored = 0;
+    let brierSum = 0;
+    for (const row of rows) {
+      const vote = row.votes.find((item) => item.id === id);
+      if (!vote) continue;
+      const prob = id === "arbiter" ? row.modelProb : vote.probability;
+      const call = id === "arbiter" ? row.call : prob >= 0.5 ? "UP" : "DOWN";
+      if (call !== "UP" && call !== "DOWN") continue;
+      scored += 1;
+      if (call === row.outcome) wins += 1;
+      brierSum += brier(prob, row.outcome === "UP");
+    }
+    out[id] = {
+      scored,
+      wins,
+      accuracy: scored ? wins / scored : null,
+      brier: scored ? brierSum / scored : null,
+    };
+  }
+  return out;
+}
+
+async function leaveOneBotOut(trainRows, validationRows) {
+  const results = [];
+  for (const id of SPECIALIST_IDS) {
+    const meta = trainMetaModel(trainRows, { omit: id });
+    let wins = 0;
+    let brierSum = 0;
+    for (const row of validationRows) {
+      const pred = predictMeta(row.features, meta, row.botProbs);
+      const prob = pred?.probUp ?? 0.5;
+      const call = prob >= 0.5 ? "UP" : "DOWN";
+      if (call === row.outcome) wins += 1;
+      brierSum += brier(prob, row.outcome === "UP");
+    }
+    results.push({
+      omitted: id,
+      accuracy: validationRows.length ? wins / validationRows.length : null,
+      brier: validationRows.length ? brierSum / validationRows.length : null,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  return results;
 }
 
 function snapshotLike(m) {
@@ -879,7 +957,7 @@ async function simulateWindows(windows, current, candles1m, candles5m, splitName
       polyDown: w.entryDown ?? (w.entryUp != null ? 1 - w.entryUp : null),
       polyUpOpen: w.openUp ?? null,
       clobSpread: null,
-      path: { p0: w.open, p30: null, p60: first?.c ?? null, p90: spot },
+      path: { p0: w.open, p30: w.p30 ?? null, p60: w.p60 ?? first?.c ?? null, p90: spot },
       spotSource: w.spot90Source || "closed-1m",
       allowMissingPrice: !priced,
       splitName,
@@ -904,6 +982,7 @@ async function simulateWindows(windows, current, candles1m, candles5m, splitName
       resolutionSource,
       convictionTier: ensemble.arbiter.convictionTier,
       features: ensemble.arbiter.features || featureVector(ctx, ensemble.specialists),
+      botProbs: ensemble.arbiter.botProbs || Object.fromEntries(ensemble.specialists.map((bot) => [bot.id, bot.probability])),
       title: w.title,
       entryUp: w.entryUp ?? null,
       entryDown: w.entryDown ?? null,

@@ -170,12 +170,16 @@ END;
 `);
 
 const DEFAULT_WEIGHTS = {
-  momentum: 0.22,
-  orderflow: 0.2,
-  reversion: 0.16,
-  regime: 0.14,
-  polyedge: 0.28,
+  strike: 0.34,
+  trajectory: 0.18,
+  smartmoney: 0.18,
+  crossvenue: 0.16,
+  volregime: 0.14,
 };
+
+const BOT_IDS = ["strike", "trajectory", "smartmoney", "crossvenue", "volregime", "arbiter"];
+
+db.prepare(`DELETE FROM bot_stats WHERE bot_id NOT IN (${BOT_IDS.map(() => "?").join(",")})`).run(...BOT_IDS);
 
 const DEFAULT_THRESHOLDS = {
   minConfidence: 0.56,
@@ -236,9 +240,19 @@ export function loadModel() {
   } catch {
     meta = null;
   }
+  let weights = { ...DEFAULT_WEIGHTS };
+  try {
+    const parsed = JSON.parse(row.weights_json);
+    const keys = Object.keys(DEFAULT_WEIGHTS);
+    if (parsed && keys.every((key) => Number.isFinite(parsed[key]))) {
+      weights = Object.fromEntries(keys.map((key) => [key, parsed[key]]));
+    }
+  } catch {
+    weights = { ...DEFAULT_WEIGHTS };
+  }
   return {
     generation: row.generation,
-    weights: { ...DEFAULT_WEIGHTS, ...JSON.parse(row.weights_json) },
+    weights,
     thresholds: { ...DEFAULT_THRESHOLDS, ...JSON.parse(row.thresholds_json) },
     meta,
   };
@@ -529,7 +543,7 @@ export function listTuning(limit = 60) {
 }
 
 export function ensureBotStats(mode) {
-  const ids = ["momentum", "orderflow", "reversion", "regime", "polyedge", "arbiter"];
+  const ids = BOT_IDS;
   const stmt = db.prepare(
     "INSERT OR IGNORE INTO bot_stats(bot_id, mode, wins, losses, abstains, brier_sum, scored) VALUES (?, ?, 0, 0, 0, 0, 0)"
   );

@@ -16,15 +16,17 @@ for (const suffix of ["", "-wal", "-shm"]) {
 const { arbiterBot, runEnsemble } = await import("./bots.mjs");
 const { DEFAULT_THRESHOLDS, DEFAULT_WEIGHTS, db, getWindow, upsertWindow } = await import("./db.mjs");
 const { officialPolymarketOutcome } = await import("./feeds.mjs");
-const { digitalFairValue, fitTemperature, trainMetaModel } = await import("./quant.mjs");
+const { fitTemperature, studentDigital, trainMetaModel } = await import("./quant.mjs");
+const { studentTCdf } = await import("./indicators.mjs");
 
 function specialists(prob = 0.62, vote = "UP") {
-  return ["momentum", "orderflow", "reversion", "regime", "polyedge"].map((id) => ({
+  return ["strike", "trajectory", "smartmoney", "crossvenue", "volregime"].map((id) => ({
     id,
     vote,
     probability: prob,
     confidence: 0.7,
     weight: DEFAULT_WEIGHTS[id],
+    keyMetrics: id === "strike" ? { z90: prob >= 0.5 ? 0.8 : -0.8 } : { trendTrust: 0.6, reversionTrust: 0.4 },
   }));
 }
 
@@ -192,11 +194,13 @@ assert.equal(resolved.pnl, 18.5);
 assert.equal(resolved.resolved_at, 456);
 
 {
-  const fair = digitalFairValue({ spot: 100200, strike: 100000, sigma1m: 0.0008, secondsLeft: 210 });
+  const fair = studentDigital({ spot: 100200, strike: 100000, sigma1m: 0.0008, df: 5, secondsLeft: 210 });
   assert.ok(fair.fairUp > 0.5);
   assert.ok(fair.zScore > 0);
-  const down = digitalFairValue({ spot: 99800, strike: 100000, sigma1m: 0.0008, secondsLeft: 210 });
+  const down = studentDigital({ spot: 99800, strike: 100000, sigma1m: 0.0008, df: 5, secondsLeft: 210 });
   assert.ok(down.fairUp < 0.5);
+  assert.ok(Math.abs(studentTCdf(0, 5) - 0.5) < 1e-6);
+  assert.ok(studentTCdf(1, 5) > 0.8 && studentTCdf(1, 5) < 0.84);
 }
 
 {
@@ -206,15 +210,21 @@ assert.equal(resolved.resolved_at, 456);
 }
 
 {
-  const rows = Array.from({ length: 80 }, (_, i) => ({
-    outcome: i % 2 === 0 ? "UP" : "DOWN",
-    features: [i % 2 === 0 ? 1.2 : -1.2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.3, 0.1, 0, 0, 0],
-  }));
+  const rows = Array.from({ length: 80 }, (_, i) => {
+    const up = i % 2 === 0;
+    const p = up ? 0.68 : 0.32;
+    return {
+      outcome: up ? "UP" : "DOWN",
+      features: [up ? 1.2 : -1.2, up ? 0.8 : -0.8, 0, 0, 0, 0, 0, 0, 0.05, up ? 0.7 : -0.7, 1],
+      botProbs: { strike: p, trajectory: p, smartmoney: 0.5, crossvenue: p, volregime: p },
+    };
+  });
   const meta = trainMetaModel(rows);
-  assert.ok(meta?.weights?.length === 17);
+  assert.ok(meta?.weights?.length === 11);
   assert.ok(meta.trainedOn >= 24);
   assert.ok(meta.calibratedOn >= 12);
   assert.ok(meta.temperature > 0);
+  assert.equal(meta.skills.smartmoney, 0);
   const sharp = fitTemperature([-2, -1.5, 1.5, 2], [0, 0, 1, 1]);
   assert.ok(sharp.temperature <= 1);
 }

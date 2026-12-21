@@ -516,6 +516,37 @@ export async function fetchVenueTape() {
   };
 }
 
+export async function fetchWindowPath(windowStart) {
+  const offsets = [30, 60, 90];
+  let since = Math.floor(windowStart * 1e9);
+  const best = { 30: null, 60: null, 90: null };
+  for (let page = 0; page < 6; page++) {
+    const data = await fetchJson(`https://api.kraken.com/0/public/Trades?pair=XBTUSD&since=${since}`, { timeout: 12000 });
+    const rows = data.result?.XXBTZUSD || [];
+    for (const row of rows) {
+      const ts = Number(row[2]);
+      const price = num(row[0]);
+      if (price == null) continue;
+      for (const offset of offsets) {
+        const target = windowStart + offset;
+        if (ts <= target && (!best[offset] || ts >= best[offset].ts)) best[offset] = { ts, price };
+      }
+    }
+    const lastTs = rows.length ? Number(rows[rows.length - 1][2]) : 0;
+    if (lastTs >= windowStart + 90) break;
+    if (!data.result?.last || String(data.result.last) === String(since)) break;
+    since = data.result.last;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  if (!best[90] && !best[60] && !best[30]) return null;
+  return {
+    p30: best[30]?.price ?? null,
+    p60: best[60]?.price ?? null,
+    p90: best[90]?.price ?? null,
+    source: "kraken-trade",
+  };
+}
+
 export async function fetchSpotAt(unixSeconds) {
   let since = Math.floor((unixSeconds - 12) * 1e9);
   let best = null;

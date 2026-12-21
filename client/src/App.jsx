@@ -291,7 +291,7 @@ export default function App() {
         </article>
       </section>
 
-      <h3 className="section-title">{lockedNow ? "6-Bot Specialist War Room · locked snapshot" : "6-Bot Specialist War Room · live analysis until 01:30"}</h3>
+      <h3 className="section-title">{lockedNow ? "6-Bot Team War Room · locked snapshot" : "6-Bot Team War Room · live analysis until 01:30"}</h3>
       <section className="bots">
         {bots.map((bot) => {
           const liveAcc = botStats[bot.id];
@@ -310,10 +310,12 @@ export default function App() {
                 <span style={{ width: `${Math.round((bot.confidence || 0) * 100)}%` }} />
               </div>
               <div className="metrics">
-                <div>Confidence <strong className="num">{pct(bot.confidence)}</strong></div>
-                <div>Weight <strong className="num">{weight == null ? (bot.id === "arbiter" ? "meta" : "—") : pct(weight)}</strong></div>
+                <div>P(Up) <strong className="num">{pct(bot.probability)}</strong></div>
+                <div>Contribution <strong className="num">{weight == null ? (bot.id === "arbiter" ? "meta" : "—") : pct(weight)}</strong></div>
                 <div>Live acc. <strong className="num">{liveAcc?.scored >= 5 ? pct(liveAcc.accuracy) : "—"}</strong></div>
                 <div>Backtest acc. <strong className="num">{btAcc?.scored >= 5 ? pct(btAcc.accuracy) : "—"}</strong></div>
+                <div>Live Brier <strong className="num">{liveAcc?.scored >= 5 && liveAcc.brier != null ? liveAcc.brier.toFixed(3) : "—"}</strong></div>
+                <div>Backtest Brier <strong className="num">{btAcc?.scored >= 5 && btAcc.brier != null ? btAcc.brier.toFixed(3) : "—"}</strong></div>
               </div>
               <p>{bot.rationale}</p>
             </article>
@@ -363,12 +365,47 @@ export default function App() {
       <section className="lab-grid">
         <article className="panel">
           <h3>Auto-Tuner & Calibration Lab</h3>
+          <h4 className="breakdown-title">Bot Contribution & Calibration Breakdown</h4>
+          <div className="table-wrap" style={{ marginBottom: 12 }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Bot</th>
+                  <th>Val accuracy</th>
+                  <th>Val Brier</th>
+                  <th>Ensemble weight</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[
+                  ["strike", "StrikeOracleBot"],
+                  ["trajectory", "MicroTrajectoryBot"],
+                  ["smartmoney", "SmartMoneyBot"],
+                  ["crossvenue", "CrossVenueFlowBot"],
+                  ["volregime", "VolatilityRegimeBot"],
+                  ["arbiter", "ChiefArbiterBot"],
+                ].map(([id, name]) => {
+                  const row = state?.backtestSummary?.validationBots?.[id];
+                  const weight = id === "arbiter" ? null : state?.model?.weights?.[id];
+                  return (
+                    <tr key={id}>
+                      <td>{name}</td>
+                      <td className="num">{row?.scored ? `${row.wins}/${row.scored} · ${pct(row.accuracy)}` : "—"}</td>
+                      <td className="num">{row?.brier == null ? "—" : row.brier.toFixed(3)}</td>
+                      <td className="num">{id === "arbiter" ? "stacked" : weight == null ? "—" : pct(weight)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <div className="muted" style={{ marginBottom: 12 }}>
+            {state?.backtestSummary?.arbiterBeatsSpecialists
+              ? "Held-out check: ChiefArbiterBot matches or beats every specialist on validation accuracy and Brier."
+              : "Held-out specialist comparison will appear after the walk-forward run."}
+          </div>
           <div className="metrics" style={{ marginBottom: 12 }}>
-            {Object.entries(state?.model?.weights || {}).map(([k, v]) => (
-              <div key={k}>{k} <strong className="num">{pct(v)}</strong></div>
-            ))}
             <div>Lock time <strong className="num">01:30</strong></div>
-            <div>Market blend <strong className="num">{pct(state?.model?.thresholds?.marketBlend)}</strong></div>
             <div>Min stake <strong className="num">{pct(state?.model?.thresholds?.minStakePct)}</strong></div>
             <div>Max stake <strong className="num">{pct(state?.model?.thresholds?.maxStakePct)}</strong></div>
           </div>
