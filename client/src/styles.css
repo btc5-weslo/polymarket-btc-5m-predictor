@@ -152,6 +152,7 @@ a { color: var(--blue); text-decoration: none; }
 }
 
 .chip.paper { background: rgba(22, 82, 240, 0.12); }
+.chip.locked { background: rgba(22, 82, 240, 0.16); color: var(--blue); font-weight: 650; }
 .chip.up { background: rgba(0, 182, 122, 0.12); color: var(--up); }
 .chip.down { background: rgba(229, 72, 77, 0.12); color: var(--down); }
 .chip.skip { background: rgba(110, 110, 115, 0.12); color: var(--muted); }

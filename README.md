@@ -1,6 +1,6 @@
 # Polymarket 5-Minute BTC Up/Down Paper Predictor
 
-Live paper-trading dashboard for Polymarket `btc-updown-5m-<window_start>` markets. Six specialist bots vote every window, ArbiterBot can skip low-conviction setups, and every result is stored in SQLite.
+Live paper-trading dashboard for Polymarket `btc-updown-5m-<window_start>` markets. Six specialist bots vote every window. ArbiterBot locks UP or DOWN at 90 seconds elapsed, the locked call stays immutable, and SKIP is reserved for last-resort outages. Results are stored in SQLite.
 
 ## Run
 

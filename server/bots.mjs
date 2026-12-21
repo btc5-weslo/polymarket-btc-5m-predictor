@@ -259,13 +259,14 @@ export function runSpecialists(ctx, weights) {
 }
 
 export function arbiterBot(ctx, specialists, weights, thresholds, bankroll) {
-  const regime = specialists.find((b) => b.id === "regime");
   let upW = 0;
   let downW = 0;
   let activeW = 0;
   let probAcc = 0;
+  let weightSum = 0;
   for (const bot of specialists) {
-    const w = (weights[bot.id] ?? bot.weight ?? 0.2) * (0.45 + 0.55 * bot.confidence);
+    const w = Math.max(0.01, (weights[bot.id] ?? bot.weight ?? 0.2) * (0.45 + 0.55 * bot.confidence));
+    weightSum += weights[bot.id] ?? 0.2;
     if (bot.vote === "UP") {
       upW += w;
       activeW += w;
@@ -275,70 +276,55 @@ export function arbiterBot(ctx, specialists, weights, thresholds, bankroll) {
     }
     probAcc += bot.probability * (weights[bot.id] ?? 0.2);
   }
-  const specialistProb = clamp(probAcc, 0.02, 0.98);
-  const marketUp = ctx.polyUp;
-  const modelProb = marketUp == null ? specialistProb : clamp(0.38 * specialistProb + 0.62 * marketUp, 0.02, 0.98);
+  const specialistProb = clamp(weightSum ? probAcc / weightSum : probAcc, 0.02, 0.98);
+  const marketUp = ctx.polyUp == null ? null : clamp(ctx.polyUp, 0, 1);
+  const marketDown = ctx.polyDown == null ? (marketUp == null ? null : clamp(1 - marketUp, 0, 1)) : clamp(ctx.polyDown, 0, 1);
+  const blend = clamp(thresholds.marketBlend ?? 0.55, 0, 1);
+  const modelProb = marketUp == null ? specialistProb : clamp((1 - blend) * specialistProb + blend * marketUp, 0.02, 0.98);
   const consensus = activeW ? Math.max(upW, downW) / activeW : 0;
-  const specialistSide = upW === downW ? null : upW > downW ? "UP" : "DOWN";
-  const marketSide = marketUp == null ? null : marketUp >= 0.5 ? "UP" : "DOWN";
-  const favoritePrice = marketUp == null ? null : Math.max(marketUp, 1 - marketUp);
-  const minFavorite = thresholds.minFavorite ?? 0.66;
-  const probBump = thresholds.probBump ?? 0.08;
-  let side = null;
-  if (marketSide && favoritePrice != null && favoritePrice >= minFavorite) {
-    const opposeW = marketSide === "UP" ? downW : upW;
-    const supportW = marketSide === "UP" ? upW : downW;
-    const strongOpposition = opposeW > supportW * 1.35 && consensus >= 0.72;
-    if (!strongOpposition) side = marketSide;
-  }
-  const entryPrice = side === "UP" ? ctx.polyUp : side === "DOWN" ? ctx.polyDown : null;
-  const rawSideProb = side === "UP" ? modelProb : side === "DOWN" ? 1 - modelProb : 0.5;
-  const sideProb =
-    side && entryPrice != null ? clamp(Math.max(rawSideProb, entryPrice + probBump), 0.02, 0.97) : rawSideProb;
-  const edge = entryPrice != null ? sideProb - entryPrice : null;
+  const btcMissing = ctx.spot == null && ctx.strike == null;
+  const oddsMissing = marketUp == null && marketDown == null;
   const reasons = [];
   let call = "SKIP";
-  if (regime?.keyMetrics?.veto) reasons.push("RegimeBot vetoed a noisy or illiquid tape");
-  if (!side) {
+  let side = null;
+  if (ctx.marketClosed) reasons.push("Polymarket market is already closed");
+  else if (oddsMissing && btcMissing) reasons.push("Polymarket odds and BTC data are both unavailable");
+  else {
+    const exactTie = Math.abs(modelProb - 0.5) < 1e-6;
+    if (exactTie) {
+      if (ctx.spot != null && ctx.strike != null) side = ctx.spot >= ctx.strike ? "UP" : "DOWN";
+      else side = "UP";
+    } else {
+      side = modelProb > 0.5 ? "UP" : "DOWN";
+    }
+    call = side;
+  }
+  const entryPrice = call === "UP" ? marketUp : call === "DOWN" ? marketDown : null;
+  if (call !== "SKIP" && (entryPrice == null || entryPrice <= 0.01 || entryPrice >= 0.99)) {
     reasons.push(
-      favoritePrice == null
-        ? "Polymarket odds unavailable"
-        : `Favorite price ${(favoritePrice * 100).toFixed(1)}¢ is below the ${(minFavorite * 100).toFixed(1)}¢ conviction gate`
+      entryPrice == null
+        ? "Chosen outcome has no executable Polymarket price"
+        : `Chosen outcome price ${(entryPrice * 100).toFixed(1)}¢ is outside the executable range`
     );
+    call = "SKIP";
+    side = null;
   }
-  if (side && specialistSide && specialistSide !== side && consensus >= 0.72) {
-    reasons.push("Specialist consensus strongly opposes the Polymarket favorite");
-  }
-  const conviction = favoritePrice == null ? 0 : clamp((favoritePrice - 0.5) / 0.3, 0, 1);
-  const edgeScore = edge == null ? 0 : clamp(edge / 0.08, 0, 1);
-  const confidence = clamp(0.4 + 0.34 * conviction + 0.16 * consensus + 0.1 * edgeScore, 0, 1);
-  if (confidence < thresholds.minConfidence) {
-    reasons.push(`Confidence ${(confidence * 100).toFixed(1)}% is below ${(thresholds.minConfidence * 100).toFixed(1)}%`);
-  }
-  if (edge == null || edge < thresholds.minEdge) {
-    reasons.push(
-      edge == null
-        ? "No executable Polymarket entry odds"
-        : `Edge ${(edge * 100).toFixed(1)} pts is below ${(thresholds.minEdge * 100).toFixed(1)} pts`
-    );
-  }
-  if (entryPrice != null && (entryPrice < 0.12 || entryPrice > 0.9)) {
-    reasons.push("Entry odds are too close to 0 or 1 for a clean paper fill");
-  }
-  if (!reasons.length && side) call = side;
+  const sideProb = call === "UP" ? modelProb : call === "DOWN" ? 1 - modelProb : 0.5;
+  const edge = entryPrice != null && call !== "SKIP" ? sideProb - entryPrice : null;
+  const conviction = clamp(Math.abs(modelProb - 0.5) * 2, 0, 1);
+  const confidence = clamp(0.3 + 0.45 * conviction + 0.25 * consensus, 0, 1);
 
   let stake = 0;
   let shares = 0;
   if (call !== "SKIP" && entryPrice) {
-    const b = (1 - entryPrice) / entryPrice;
-    const kelly = b > 0 ? (sideProb * (b + 1) - 1) / b : 0;
-    const frac = Math.max(0, kelly) * thresholds.kellyFraction;
-    const raw = bankroll * Math.min(frac, thresholds.maxStakePct);
-    stake = Math.max(thresholds.minStake, raw);
-    stake = Math.min(stake, bankroll * thresholds.maxStakePct, bankroll * 0.05);
-    if (stake < 1 || stake > bankroll) {
+    const minPct = clamp(thresholds.minStakePct ?? 0.004, 0.001, 0.02);
+    const maxPct = clamp(Math.max(minPct, thresholds.maxStakePct ?? 0.02), minPct, 0.05);
+    const scale = clamp(0.35 * conviction + 0.65 * confidence, 0, 1);
+    stake = bankroll * (minPct + (maxPct - minPct) * scale);
+    stake = Math.min(stake, bankroll * maxPct, bankroll);
+    if (!(stake > 0) || !(bankroll > 0)) {
       call = "SKIP";
-      reasons.push("Bankroll cannot support the minimum paper stake");
+      reasons.push("Paper bankroll cannot fund a stake");
       stake = 0;
     } else {
       shares = stake / entryPrice;
@@ -348,7 +334,7 @@ export function arbiterBot(ctx, specialists, weights, thresholds, bankroll) {
   const rationale =
     call === "SKIP"
       ? `SKIP / NO BET — ${reasons.join("; ")}.`
-      : `${call} paper entry at ${(entryPrice * 100).toFixed(1)}¢, model ${(sideProb * 100).toFixed(1)}%, edge ${(edge * 100).toFixed(1)} pts, consensus ${(consensus * 100).toFixed(1)}%.`;
+      : `${call} locked from weighted consensus ${(modelProb * 100).toFixed(1)}% Up, entry ${(entryPrice * 100).toFixed(1)}¢, confidence ${(confidence * 100).toFixed(0)}%, stake ${stake.toFixed(2)}.`;
 
   return {
     id: "arbiter",

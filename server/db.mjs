@@ -3,9 +3,9 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const DATA_DIR = path.resolve("data");
-const DB_PATH = path.join(DATA_DIR, "predictor.sqlite");
+const DB_PATH = process.env.PREDICTOR_DB || path.join(DATA_DIR, "predictor.sqlite");
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 
 export const db = new DatabaseSync(DB_PATH);
 db.exec("PRAGMA journal_mode = WAL");
@@ -104,6 +104,31 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+DROP TRIGGER IF EXISTS windows_freeze_prediction;
+CREATE TRIGGER windows_freeze_prediction
+BEFORE UPDATE ON windows
+WHEN OLD.status IN ('locked', 'skipped', 'resolved')
+ AND (
+   IFNULL(NEW.ensemble_call, '') != IFNULL(OLD.ensemble_call, '')
+   OR IFNULL(NEW.entry_price, -1) != IFNULL(OLD.entry_price, -1)
+   OR IFNULL(NEW.stake, -1) != IFNULL(OLD.stake, -1)
+   OR IFNULL(NEW.locked_at, -1) != IFNULL(OLD.locked_at, -1)
+   OR IFNULL(NEW.confidence, -1) != IFNULL(OLD.confidence, -1)
+   OR IFNULL(NEW.votes_json, '') != IFNULL(OLD.votes_json, '')
+   OR IFNULL(NEW.shares, -1) != IFNULL(OLD.shares, -1)
+   OR IFNULL(NEW.edge, -1) != IFNULL(OLD.edge, -1)
+   OR IFNULL(NEW.model_prob, -1) != IFNULL(OLD.model_prob, -1)
+   OR IFNULL(NEW.skip_reason, '') != IFNULL(OLD.skip_reason, '')
+   OR IFNULL(NEW.rationale, '') != IFNULL(OLD.rationale, '')
+   OR IFNULL(NEW.entry_up, -1) != IFNULL(OLD.entry_up, -1)
+   OR IFNULL(NEW.entry_down, -1) != IFNULL(OLD.entry_down, -1)
+   OR (OLD.status = 'resolved' AND NEW.status != 'resolved')
+   OR (OLD.status IN ('locked', 'skipped') AND NEW.status NOT IN ('locked', 'skipped', 'resolved'))
+ )
+BEGIN
+  SELECT RAISE(ABORT, 'locked prediction is immutable');
+END;
 `);
 
 const DEFAULT_WEIGHTS = {
@@ -118,12 +143,14 @@ const DEFAULT_THRESHOLDS = {
   minConfidence: 0.56,
   minEdge: 0.02,
   minConsensus: 0.5,
-  minFavorite: 0.68,
+  minFavorite: 0.5,
   probBump: 0.08,
   kellyFraction: 0.25,
+  marketBlend: 0.55,
+  minStakePct: 0.004,
   maxStakePct: 0.02,
-  minStake: 15,
-  entrySeconds: 60,
+  minStake: 1,
+  entrySeconds: 90,
   startingBankroll: 10000,
 };
 
@@ -181,7 +208,7 @@ export function upsertWindow(row) {
     .get(row.mode, row.window_start);
   if (!existing) {
     db.prepare(`
-      INSERT INTO windows (
+      INSERT OR IGNORE INTO windows (
         mode, window_start, slug, title, polymarket_url, status,
         btc_open, btc_close, btc_open_source, btc_close_source,
         spot_outcome, poly_outcome, outcome, outcome_source, outcomes_agree,
@@ -199,11 +226,14 @@ export function upsertWindow(row) {
         @votes_json, @rationale, @locked_at, @resolved_at, @created_at
       )
     `).run(normalizeWindow(row));
-    return db.prepare("SELECT * FROM windows WHERE mode = ? AND window_start = ?").get(row.mode, row.window_start);
+    const inserted = db.prepare("SELECT * FROM windows WHERE mode = ? AND window_start = ?").get(row.mode, row.window_start);
+    if (!inserted) return null;
+    if (inserted.status === "watching" || inserted.created_at === row.created_at) return inserted;
   }
-  const merged = { ...existing, ...row };
-  const current = db.prepare("SELECT * FROM windows WHERE id = ?").get(existing.id);
-  const next = { ...current, ...row };
+  const current = db
+    .prepare("SELECT * FROM windows WHERE mode = ? AND window_start = ?")
+    .get(row.mode, row.window_start);
+  const next = freezePrediction(current, row);
   db.prepare(`
     UPDATE windows SET
       slug=@slug, title=@title, polymarket_url=@polymarket_url, status=@status,
@@ -214,8 +244,60 @@ export function upsertWindow(row) {
       stake=@stake, entry_price=@entry_price, shares=@shares, pnl=@pnl, bankroll_after=@bankroll_after,
       generation=@generation, votes_json=@votes_json, rationale=@rationale, locked_at=@locked_at, resolved_at=@resolved_at
     WHERE id=@id
-  `).run(updateParams(next, existing.id));
-  return db.prepare("SELECT * FROM windows WHERE id = ?").get(existing.id);
+  `).run(updateParams(next, current.id));
+  return db.prepare("SELECT * FROM windows WHERE id = ?").get(current.id);
+}
+
+const FROZEN_PREDICTION_FIELDS = [
+  "ensemble_call",
+  "entry_price",
+  "stake",
+  "locked_at",
+  "confidence",
+  "votes_json",
+  "shares",
+  "edge",
+  "model_prob",
+  "skip_reason",
+  "rationale",
+  "entry_up",
+  "entry_down",
+  "generation",
+];
+
+function freezePrediction(current, incoming) {
+  const frozen = current.status === "locked" || current.status === "skipped" || current.status === "resolved";
+  if (!frozen) return { ...current, ...incoming };
+  const next = { ...current };
+  const allowed = [
+    "status",
+    "title",
+    "slug",
+    "polymarket_url",
+    "btc_open",
+    "btc_close",
+    "btc_open_source",
+    "btc_close_source",
+    "spot_outcome",
+    "poly_outcome",
+    "outcome",
+    "outcome_source",
+    "outcomes_agree",
+    "poly_up",
+    "poly_down",
+    "pnl",
+    "bankroll_after",
+    "resolved_at",
+  ];
+  for (const key of allowed) {
+    if (incoming[key] !== undefined && incoming[key] !== null) next[key] = incoming[key];
+  }
+  if (current.status === "resolved") next.status = "resolved";
+  else if (incoming.status === "resolved") next.status = "resolved";
+  else next.status = current.status;
+  for (const key of FROZEN_PREDICTION_FIELDS) next[key] = current[key];
+  if (current.btc_open != null) next.btc_open = current.btc_open;
+  return next;
 }
 
 function updateParams(row, id) {

@@ -60,6 +60,7 @@ const state = {
 
 let model = loadModel();
 let bankroll = Number(getSetting("bankroll", model.thresholds.startingBankroll));
+export const LOCK_AT_SECONDS = 90;
 let loopTimer = null;
 let ticking = false;
 
@@ -68,11 +69,10 @@ function nowSec() {
 }
 
 function applySettingsToModel() {
-  const entrySeconds = Number(getSetting("entrySeconds", model.thresholds.entrySeconds));
   const maxStakePct = Number(getSetting("maxStakePct", model.thresholds.maxStakePct));
   const kellyFraction = Number(getSetting("kellyFraction", model.thresholds.kellyFraction));
   const startingBankroll = Number(getSetting("startingBankroll", model.thresholds.startingBankroll));
-  model.thresholds.entrySeconds = entrySeconds;
+  model.thresholds.entrySeconds = LOCK_AT_SECONDS;
   model.thresholds.maxStakePct = maxStakePct;
   model.thresholds.kellyFraction = kellyFraction;
   model.thresholds.startingBankroll = startingBankroll;
@@ -155,6 +155,7 @@ async function refreshLiveMarket() {
     polyUpOpen: existing?.entry_up ?? event?.upPrice ?? null,
     clobSpread,
     atrPct,
+    marketClosed: Boolean(event?.closed),
   };
   const ensemble = runEnsemble(ctx, model, bankroll);
 
@@ -193,6 +194,8 @@ async function refreshLiveMarket() {
     candles1m: c1.slice(-90),
     candles5m: (candles5m?.candles || []).slice(-48),
     ensemble,
+    elapsed: nowSec() - windowStart,
+    lockAtSeconds: LOCK_AT_SECONDS,
     prediction: existing
       ? {
           status: existing.status,
@@ -202,6 +205,9 @@ async function refreshLiveMarket() {
           edge: existing.edge,
           stake: existing.stake,
           entry_price: existing.entry_price,
+          locked_at: existing.locked_at,
+          rationale: existing.rationale,
+          votes: existing.votes_json ? JSON.parse(existing.votes_json) : [],
         }
       : null,
   };
@@ -229,23 +235,15 @@ async function refreshLiveMarket() {
 
 async function lockPrediction(live) {
   const row = getWindow("live", live.windowStart);
-  if (!row || row.status === "locked" || row.status === "resolved" || row.status === "skipped") return;
+  if (!row || row.locked_at || row.status === "locked" || row.status === "resolved" || row.status === "skipped") return;
+  if (live.windowStart !== windowStartUnix()) return;
   const elapsed = nowSec() - live.windowStart;
-  const entrySeconds = model.thresholds.entrySeconds;
-  if (elapsed < entrySeconds) return;
-  if (live.secondsLeft < 25) {
-    upsertWindow({
-      ...row,
-      status: "skipped",
-      ensemble_call: "SKIP",
-      skip_reason: "Missed entry window",
-      votes_json: JSON.stringify(live.ensemble.votes),
-      locked_at: Date.now(),
-    });
-    return;
-  }
-  const arb = live.ensemble.arbiter;
+  if (elapsed < LOCK_AT_SECONDS) return;
+  const arb = live.ensemble?.arbiter;
+  if (!arb) return;
+  if (elapsed >= 300) return;
   const call = arb.call;
+  const skipReason = arb.skipReason;
   upsertWindow({
     ...row,
     status: call === "SKIP" ? "skipped" : "locked",
@@ -253,16 +251,16 @@ async function lockPrediction(live) {
     btc_open_source: live.btcOpenSource ?? row.btc_open_source,
     poly_up: live.poly?.up ?? row.poly_up,
     poly_down: live.poly?.down ?? row.poly_down,
-    entry_up: live.poly?.up ?? null,
-    entry_down: live.poly?.down ?? null,
+    entry_up: call === "SKIP" ? null : live.poly?.up ?? null,
+    entry_down: call === "SKIP" ? null : live.poly?.down ?? null,
     ensemble_call: call,
-    skip_reason: arb.skipReason,
+    skip_reason: skipReason,
     confidence: arb.confidence,
-    edge: arb.edge,
+    edge: call === "SKIP" ? null : arb.edge,
     model_prob: arb.modelProb,
-    stake: arb.stake,
-    entry_price: arb.entryPrice,
-    shares: arb.shares,
+    stake: call === "SKIP" ? 0 : arb.stake,
+    entry_price: call === "SKIP" ? null : arb.entryPrice,
+    shares: call === "SKIP" ? 0 : arb.shares,
     generation: model.generation,
     votes_json: JSON.stringify(live.ensemble.votes),
     rationale: arb.rationale,
@@ -270,6 +268,21 @@ async function lockPrediction(live) {
     title: live.title,
     polymarket_url: live.url,
   });
+  const locked = getWindow("live", live.windowStart);
+  if (state.live?.windowStart === live.windowStart && locked) {
+    state.live.prediction = {
+      status: locked.status,
+      ensemble_call: locked.ensemble_call,
+      skip_reason: locked.skip_reason,
+      confidence: locked.confidence,
+      edge: locked.edge,
+      stake: locked.stake,
+      entry_price: locked.entry_price,
+      locked_at: locked.locked_at,
+      rationale: locked.rationale,
+      votes: locked.votes_json ? JSON.parse(locked.votes_json) : [],
+    };
+  }
 }
 
 async function resolveWindow(windowStart) {
@@ -419,22 +432,16 @@ export async function runAutoTune(reason = "manual") {
     const sum = ids.reduce((a, id) => a + nextWeights[id], 0);
     for (const id of ids) nextWeights[id] = nextWeights[id] / sum;
 
-    const nextThresholds = { ...model.thresholds };
+    const nextThresholds = { ...model.thresholds, entrySeconds: LOCK_AT_SECONDS };
     const live = computeModeStats("live");
     const focus = live.traded >= 12 ? live : computeModeStats("backtest");
-    if (focus.accuracy != null && focus.traded >= 12) {
-      if (focus.accuracy < 0.75) {
-        nextThresholds.minConfidence = Math.min(0.7, nextThresholds.minConfidence + 0.01);
-        nextThresholds.minEdge = Math.min(0.06, nextThresholds.minEdge + 0.003);
-        nextThresholds.minConsensus = Math.min(0.68, nextThresholds.minConsensus + 0.008);
-      } else if (focus.selectivity != null && focus.selectivity < 0.18 && focus.accuracy >= 0.75) {
-        nextThresholds.minConfidence = Math.max(0.52, nextThresholds.minConfidence - 0.008);
-        nextThresholds.minEdge = Math.max(0.015, nextThresholds.minEdge - 0.002);
-      }
-    } else if ((focus.traded || 0) < 12) {
-      nextThresholds.minConfidence = Math.max(0.52, Math.min(nextThresholds.minConfidence, 0.58));
-      nextThresholds.minEdge = Math.max(0.015, Math.min(nextThresholds.minEdge, 0.03));
-      nextThresholds.minConsensus = Math.max(0.52, Math.min(nextThresholds.minConsensus, 0.58));
+    if (focus.pnl != null && focus.traded >= 12) {
+      const nextMax = focus.pnl < 0 ? (nextThresholds.maxStakePct || 0.02) * 0.9 : (nextThresholds.maxStakePct || 0.02) * 1.05;
+      nextThresholds.maxStakePct = Math.max(0.008, Math.min(0.04, nextMax));
+      nextThresholds.minStakePct = Math.max(
+        0.002,
+        Math.min(nextThresholds.maxStakePct * 0.4, nextThresholds.minStakePct || 0.004)
+      );
     }
 
     model = {
@@ -485,6 +492,8 @@ function evaluateStored(mode, currentModel) {
     const ctx = {
       polyUp: row.entry_up ?? row.poly_up,
       polyDown: row.entry_down ?? row.poly_down,
+      spot: row.btc_close ?? row.btc_open,
+      strike: row.btc_open,
     };
     const arb = arbiterBot(ctx, specialists, currentModel.weights, currentModel.thresholds, bank);
     if (arb.call === "SKIP") continue;
@@ -569,7 +578,7 @@ export async function runWalkForward({ hours = 24, generations = 5 } = {}) {
         w.title = event.title;
         if (event.upTokenId) {
           const history = await fetchPriceHistory(event.upTokenId, { interval: "1d", bucketSeconds: 60 });
-          const entryTs = w.windowStart + model.thresholds.entrySeconds;
+          const entryTs = w.windowStart + LOCK_AT_SECONDS;
           w.entryUp = priceAtOrBefore(history, entryTs);
           if (w.entryUp != null) w.entryDown = 1 - w.entryUp;
           const openUp = priceAtOrBefore(history, w.windowStart);
@@ -580,6 +589,7 @@ export async function runWalkForward({ hours = 24, generations = 5 } = {}) {
       }
       if (idx % 8 === 0) {
         state.backtest.progress = 0.12 + 0.38 * (idx / windows.length);
+        await new Promise((resolve) => setImmediate(resolve));
       }
     });
 
@@ -597,7 +607,7 @@ export async function runWalkForward({ hours = 24, generations = 5 } = {}) {
       weights: { ...DEFAULT_WEIGHTS },
       thresholds: {
         ...DEFAULT_THRESHOLDS,
-        entrySeconds: model.thresholds.entrySeconds,
+        entrySeconds: LOCK_AT_SECONDS,
         startingBankroll: model.thresholds.startingBankroll,
         maxStakePct: model.thresholds.maxStakePct,
         kellyFraction: model.thresholds.kellyFraction,
@@ -608,14 +618,14 @@ export async function runWalkForward({ hours = 24, generations = 5 } = {}) {
     for (let g = 1; g <= generations; g++) {
       state.backtest.message = `Walk-forward generation ${g}/${generations}`;
       state.backtest.progress = 0.52 + 0.4 * ((g - 1) / generations);
-      const trainRows = simulateWindows(train, current, c1.candles, c5.candles, "train");
-      const valRows = simulateWindows(validation, current, c1.candles, c5.candles, "validation");
+      const trainRows = await simulateWindows(train, current, c1.candles, c5.candles, "train");
+      const valRows = await simulateWindows(validation, current, c1.candles, c5.candles, "validation");
       const trainM = metricsFromRows(trainRows);
       const valM = metricsFromRows(valRows);
       genReports.push({ generation: g, train: trainM, validation: valM, model: snapshotLike(current) });
 
       const before = snapshotLike(current);
-      current = tuneFromRows(trainRows, current, train, c1.candles, c5.candles);
+      current = await tuneFromRows(trainRows, current, train, c1.candles, c5.candles);
       current.generation = model.generation + g;
       insertTuning({
         mode: "backtest",
@@ -633,8 +643,8 @@ export async function runWalkForward({ hours = 24, generations = 5 } = {}) {
       await new Promise((r) => setImmediate(r));
     }
 
-    const finalTrain = simulateWindows(train, current, c1.candles, c5.candles, "train");
-    const finalVal = simulateWindows(validation, current, c1.candles, c5.candles, "validation");
+    const finalTrain = await simulateWindows(train, current, c1.candles, c5.candles, "train");
+    const finalVal = await simulateWindows(validation, current, c1.candles, c5.candles, "validation");
     const lastLog = genReports[genReports.length - 1];
     if (lastLog) {
       const afterM = metricsFromRows(finalVal);
@@ -701,12 +711,14 @@ export async function runWalkForward({ hours = 24, generations = 5 } = {}) {
         recordBotResult("backtest", vote.id, mapped, row.outcome, vote.probability);
       }
       insertEquity("backtest", bank, bank - current.thresholds.startingBankroll);
+      if (persisted.indexOf(row) % 12 === 0) await new Promise((resolve) => setImmediate(resolve));
     }
 
     model = current;
     saveModel(model);
     setMeta("backtestHours", hours);
     setMeta("backtestCompletedAt", Date.now());
+    setMeta("backtestRules", "always-trade-90s");
     setMeta("backtestSource", c1.source);
     setMeta(
       "backtestSummary",
@@ -737,11 +749,12 @@ function snapshotLike(m) {
   return { generation: m.generation, weights: { ...m.weights }, thresholds: { ...m.thresholds } };
 }
 
-function simulateWindows(windows, current, candles1m, candles5m, splitName) {
+async function simulateWindows(windows, current, candles1m, candles5m, splitName) {
   const rows = [];
   let bank = current.thresholds.startingBankroll;
   for (const w of windows) {
-    const entryTs = w.windowStart + current.thresholds.entrySeconds;
+    if (rows.length % 8 === 0) await new Promise((resolve) => setImmediate(resolve));
+    const entryTs = w.windowStart + LOCK_AT_SECONDS;
     const hist1 = candlesUntil(candles1m, entryTs);
     const hist5 = candlesUntil(candles5m, w.windowStart + 1);
     const spotCandle = candles1m.filter((c) => c.t < entryTs).at(-1);
@@ -750,7 +763,7 @@ function simulateWindows(windows, current, candles1m, candles5m, splitName) {
     const ctx = {
       spot,
       strike: w.open,
-      secondsLeft: 300 - current.thresholds.entrySeconds,
+      secondsLeft: 300 - LOCK_AT_SECONDS,
       candles1m: hist1,
       candles5m: hist5,
       book: null,
@@ -812,7 +825,7 @@ function reconstructTradesFromCandles(candles) {
   return trades;
 }
 
-function tuneFromRows(rows, current, trainWindows, candles1m, candles5m) {
+async function tuneFromRows(rows, current, trainWindows, candles1m, candles5m) {
   const weights = { ...current.weights };
   const ids = Object.keys(weights);
   for (const id of ids) {
@@ -836,21 +849,23 @@ function tuneFromRows(rows, current, trainWindows, candles1m, candles5m) {
 
   const candidate = { generation: current.generation, weights, thresholds: { ...current.thresholds } };
   const grid = [];
-  for (const minFavorite of [0.6, 0.64, 0.66, 0.68, 0.72]) {
-    for (const minConfidence of [0.52, 0.56, 0.6]) {
-      for (const probBump of [0.06, 0.08, 0.1]) {
-        grid.push({ minFavorite, minConfidence, probBump, minEdge: 0.02, minConsensus: 0.5 });
+  for (const marketBlend of [0.35, 0.5, 0.65]) {
+    for (const minStakePct of [0.003, 0.005, 0.008]) {
+      for (const maxStakePct of [0.015, 0.02, 0.03]) {
+        grid.push({ marketBlend, minStakePct, maxStakePct, entrySeconds: LOCK_AT_SECONDS });
       }
     }
   }
-  const minTrades = Math.max(16, Math.round(trainWindows.length * 0.22));
+  const tradeable = trainWindows.filter((w) => w.entryUp != null).length || trainWindows.length;
+  const minTrades = Math.max(8, Math.round(tradeable * 0.85));
   let best = null;
   for (const tweak of grid) {
+    await new Promise((resolve) => setImmediate(resolve));
     const trial = {
       ...candidate,
       thresholds: { ...candidate.thresholds, ...tweak },
     };
-    const scored = metricsFromRows(simulateWindows(trainWindows, trial, candles1m, candles5m, "train-grid"));
+    const scored = metricsFromRows(await simulateWindows(trainWindows, trial, candles1m, candles5m, "train-grid"));
     const meets = (scored.traded || 0) >= minTrades;
     const hitTarget = (scored.accuracy ?? 0) >= 0.75 ? 1 : 0;
     const rank = [
@@ -904,12 +919,14 @@ async function resolveDueWindows() {
   const recent = listWindows("live", { limit: 40 });
   const pending = recent.filter((r) => r.window_start < current && r.status !== "resolved");
   for (const row of pending) {
-    if (row.status === "watching") {
+    if (row.status === "watching" && !row.locked_at) {
       upsertWindow({
         ...row,
         status: "skipped",
         ensemble_call: "SKIP",
-        skip_reason: row.skip_reason || "No locked prediction before window close",
+        skip_reason: row.skip_reason || "Window closed before the 90-second lock",
+        locked_at: Date.now(),
+        stake: 0,
       });
     }
     await resolveWindow(row.window_start);
@@ -942,7 +959,13 @@ export async function tick() {
 export function startLoop() {
   if (loopTimer) return;
   tick();
-  loopTimer = setInterval(tick, 2000);
+  loopTimer = setInterval(tick, 1000);
+  setInterval(() => {
+    const live = state.live;
+    if (!live || live.windowStart !== windowStartUnix()) return;
+    if (nowSec() - live.windowStart < LOCK_AT_SECONDS) return;
+    lockPrediction(live).catch(() => {});
+  }, 1000);
 }
 
 export function getPublicState() {
@@ -968,7 +991,7 @@ export function getPublicState() {
       kellyFraction: model.thresholds.kellyFraction,
       entrySeconds: model.thresholds.entrySeconds,
     },
-    live: state.live,
+    live: publicLive(),
     liveStats,
     backStats,
     graduation: graduation(),
@@ -994,6 +1017,32 @@ function decorateBotStats(mode) {
     accuracy: s.scored ? s.wins / s.scored : null,
     brier: s.scored ? s.brier_sum / s.scored : null,
   }));
+}
+
+function publicLive() {
+  if (!state.live) return null;
+  const row = getWindow("live", state.live.windowStart);
+  const elapsed = nowSec() - state.live.windowStart;
+  return {
+    ...state.live,
+    elapsed,
+    secondsLeft: Math.max(0, state.live.windowStart + 300 - nowSec()),
+    lockAtSeconds: LOCK_AT_SECONDS,
+    prediction: row
+      ? {
+          status: row.status,
+          ensemble_call: row.ensemble_call,
+          skip_reason: row.skip_reason,
+          confidence: row.confidence,
+          edge: row.edge,
+          stake: row.stake,
+          entry_price: row.entry_price,
+          locked_at: row.locked_at,
+          rationale: row.rationale,
+          votes: row.votes_json ? JSON.parse(row.votes_json) : [],
+        }
+      : state.live.prediction,
+  };
 }
 
 function serializeWindow(row) {
@@ -1028,13 +1077,8 @@ export function updateSettings(body) {
       model.thresholds.kellyFraction = n;
     }
   }
-  if (body.entrySeconds != null) {
-    const n = Math.round(Number(body.entrySeconds));
-    if (n >= 15 && n <= 180) {
-      setSetting("entrySeconds", n);
-      model.thresholds.entrySeconds = n;
-    }
-  }
+  model.thresholds.entrySeconds = LOCK_AT_SECONDS;
+  setSetting("entrySeconds", LOCK_AT_SECONDS);
   saveModel(model);
   return getPublicState().settings;
 }
@@ -1048,8 +1092,9 @@ export function resetPaperBankroll() {
 }
 
 export function maybeStartBacktest() {
+  const rules = getMeta("backtestRules");
   const done = getMeta("backtestCompletedAt");
-  if (!done) {
+  if (!done || rules !== "always-trade-90s") {
     runWalkForward({ hours: 24, generations: 5 }).catch((err) => {
       state.backtest.error = err.message;
     });

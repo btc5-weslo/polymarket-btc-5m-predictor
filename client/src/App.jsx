@@ -15,6 +15,13 @@ function fmtCountdown(sec) {
   return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
 }
 
+function fmtLockIn(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, "0")}`;
+}
+
 function windowLabel(ts) {
   if (!ts) return "—";
   return new Date(ts * 1000).toLocaleString("en-US", {
@@ -137,7 +144,11 @@ export default function App() {
     }
   }
 
-  const bots = live?.ensemble?.votes || [];
+  const lockedNow = live?.prediction?.status === "locked" || live?.prediction?.status === "resolved" || live?.prediction?.status === "skipped";
+  const bots = lockedNow && live?.prediction?.votes?.length ? live.prediction.votes : live?.ensemble?.votes || [];
+  const elapsed =
+    live?.windowStart != null ? Math.max(0, Math.floor(Date.now() / 1000) - live.windowStart) : live?.elapsed ?? null;
+  const lockIn = elapsed == null ? null : Math.max(0, 90 - elapsed);
   const botStats = Object.fromEntries((state?.liveBots || []).map((b) => [b.bot_id, b]));
   const backBotStats = Object.fromEntries((state?.backBots || []).map((b) => [b.bot_id, b]));
 
@@ -199,17 +210,26 @@ export default function App() {
                 <span style={{ width: `${Math.round((gate?.progress || 0) * 100)}%` }} />
               </div>
             </div>
-            <div className="muted" style={{ marginTop: 12 }}>
-              Locked call:{" "}
-              <strong>
-                {live?.prediction?.ensemble_call || live?.ensemble?.arbiter?.call || "Waiting for entry"}
-              </strong>
-              {live?.prediction?.ensemble_call && live.prediction.ensemble_call !== "SKIP" ? (
-                <span className="num">
-                  {" "}
-                  · {((live.prediction.entry_price || 0) * 100).toFixed(1)}¢ · stake {money(live.prediction.stake)}
-                </span>
-              ) : null}
+            <div style={{ marginTop: 12 }}>
+              {lockedNow ? (
+                <>
+                  <span className="chip locked">LOCKED at 01:30</span>
+                  <div className="price-xl num" style={{ fontSize: 28, marginTop: 8 }}>
+                    {live?.prediction?.ensemble_call || "—"}
+                  </div>
+                  {live?.prediction?.ensemble_call && live.prediction.ensemble_call !== "SKIP" ? (
+                    <div className="muted num">
+                      {((live.prediction.entry_price || 0) * 100).toFixed(1)}¢ · stake {money(live.prediction.stake)} · confidence {pct(live.prediction.confidence)} · this call stays fixed
+                    </div>
+                  ) : (
+                    <div className="muted">{live?.prediction?.skip_reason || "Last-resort skip"}</div>
+                  )}
+                </>
+              ) : (
+                <div className="muted num">
+                  Locks in {fmtLockIn(lockIn)} at 01:30 elapsed
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -265,7 +285,7 @@ export default function App() {
         </article>
       </section>
 
-      <h3 className="section-title">6-Bot Specialist War Room</h3>
+      <h3 className="section-title">{lockedNow ? "6-Bot Specialist War Room · locked snapshot" : "6-Bot Specialist War Room · live analysis until 01:30"}</h3>
       <section className="bots">
         {bots.map((bot) => {
           const liveAcc = botStats[bot.id];
@@ -340,11 +360,10 @@ export default function App() {
             {Object.entries(state?.model?.weights || {}).map(([k, v]) => (
               <div key={k}>{k} <strong className="num">{pct(v)}</strong></div>
             ))}
-            <div>Min confidence <strong className="num">{pct(state?.model?.thresholds?.minConfidence)}</strong></div>
-            <div>Min edge <strong className="num">{pct(state?.model?.thresholds?.minEdge)}</strong></div>
-            <div>Min consensus <strong className="num">{pct(state?.model?.thresholds?.minConsensus)}</strong></div>
-            <div>Favorite gate <strong className="num">{pct(state?.model?.thresholds?.minFavorite)}</strong></div>
-            <div>Kelly fraction <strong className="num">{pct(state?.model?.thresholds?.kellyFraction)}</strong></div>
+            <div>Lock time <strong className="num">01:30</strong></div>
+            <div>Market blend <strong className="num">{pct(state?.model?.thresholds?.marketBlend)}</strong></div>
+            <div>Min stake <strong className="num">{pct(state?.model?.thresholds?.minStakePct)}</strong></div>
+            <div>Max stake <strong className="num">{pct(state?.model?.thresholds?.maxStakePct)}</strong></div>
           </div>
           <div className="chip-row" style={{ marginBottom: 12 }}>
             <button className="primary" disabled={!!busy} onClick={() => post("/api/tune")}>
@@ -362,7 +381,6 @@ export default function App() {
                 startingBankroll: Number(settings.startingBankroll),
                 maxStakePct: Number(settings.maxStakePct),
                 kellyFraction: Number(settings.kellyFraction),
-                entrySeconds: Number(settings.entrySeconds),
               });
             }}
           >
@@ -375,8 +393,8 @@ export default function App() {
             <label>Kelly fraction
               <input className="num" value={settings?.kellyFraction ?? ""} onChange={(e) => setSettings({ ...settings, kellyFraction: e.target.value })} />
             </label>
-            <label>Entry seconds
-              <input className="num" value={settings?.entrySeconds ?? ""} onChange={(e) => setSettings({ ...settings, entrySeconds: e.target.value })} />
+            <label>Lock time
+              <input className="num" value="90 seconds" readOnly />
             </label>
             <button className="primary" type="submit">Save paper controls</button>
             <button className="ghost" type="button" onClick={() => post("/api/reset-bankroll")}>Reset paper bankroll</button>

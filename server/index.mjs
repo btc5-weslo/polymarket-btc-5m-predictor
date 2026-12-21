@@ -91,5 +91,5 @@ const PORT = Number(process.env.PORT || 3000);
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`BTC 5m paper predictor listening on http://0.0.0.0:${PORT}`);
   startLoop();
-  maybeStartBacktest();
+  setImmediate(() => maybeStartBacktest());
 });
