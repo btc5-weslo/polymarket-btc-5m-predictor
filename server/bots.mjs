@@ -15,7 +15,9 @@ import {
   wickRatios,
 } from "./indicators.mjs";
 import { bookImbalance, tradeFlow } from "./feeds.mjs";
-import { convictionTier, featureVector, predictMeta, studentDigital } from "./quant.mjs";
+import { convictionTier, featureVector } from "./quant.mjs";
+import { DEFAULT_POLICY, evaluateSniper } from "./policy.mjs";
+import { calibrateProb, settlementVarianceSeconds, twapDigital } from "./twap.mjs";
 
 export const SPECIALISTS = [
   { id: "strike", name: "StrikeOracleBot", role: "Binary Settlement & Heavy-Tail Pricing" },
@@ -63,18 +65,36 @@ function marketState(ctx) {
   const df = studentDf(returns.slice(-120));
   const windowStart = ctx.windowStart;
   const first = windowStart != null ? candles.find((c) => c.t === windowStart) : null;
-  const p0 = ctx.path?.p0 ?? ctx.strike ?? first?.o ?? null;
+  const p0 = ctx.strike ?? ctx.path?.p0 ?? first?.o ?? null;
   const p30 = ctx.path?.p30 ?? null;
   const p60 = ctx.path?.p60 ?? first?.c ?? null;
   const p90 = ctx.path?.p90 ?? ctx.spot ?? p60 ?? p0;
   const secondsLeft = ctx.secondsLeft ?? 210;
-  return { candles, closes, returns, sigma, df, p0, p30, p60, p90, secondsLeft };
+  const elapsed = ctx.elapsed ?? Math.max(0, 300 - secondsLeft);
+  return { candles, closes, returns, sigma, df, p0, p30, p60, p90, secondsLeft, elapsed };
 }
 
 function strikeZ(price, strike, sigma, elapsedSec) {
   if (!(price > 0) || !(strike > 0)) return 0;
-  const minutes = Math.max(elapsedSec, 1) / 60;
-  return Math.log(price / strike) / (Math.max(sigma, 1e-6) * Math.sqrt(minutes));
+  const varianceSeconds = settlementVarianceSeconds(elapsedSec);
+  return Math.log(price / strike) / (Math.max(sigma, 1e-6) * Math.sqrt(Math.max(varianceSeconds, 1) / 60));
+}
+
+function fairDigital(ctx, state, spot = null) {
+  return twapDigital({
+    spot: spot ?? ctx.spot ?? state.p90,
+    strike: ctx.strike ?? state.p0,
+    sigma1m: state.sigma,
+    df: state.df,
+    elapsedSec: state.elapsed,
+    partialTwap: ctx.partialTwap ?? null,
+  });
+}
+
+function probFromZ(z, ctx, state) {
+  const strike = ctx.strike ?? state.p0;
+  const sigmaRemain = state.sigma * Math.sqrt(Math.max(settlementVarianceSeconds(state.elapsed), 1) / 60);
+  return fairDigital(ctx, state, strike * Math.exp(z * sigmaRemain));
 }
 
 function depthImbalance(book, levels = 8) {
@@ -95,31 +115,18 @@ export function strikeOracleBot(ctx, weight) {
   const meta = SPECIALISTS[0];
   const state = marketState(ctx);
   const spot = ctx.spot ?? state.p90;
-  const priced = studentDigital({
-    spot,
-    strike: ctx.strike ?? state.p0,
-    sigma1m: state.sigma,
-    df: state.df,
-    mu1m: 0,
-    secondsLeft: state.secondsLeft,
-  });
+  const priced = fairDigital(ctx, state, spot);
   const z30 = state.p30 ? strikeZ(state.p30, state.p0, state.sigma, 30) : null;
   const z60 = state.p60 ? strikeZ(state.p60, state.p0, state.sigma, 60) : null;
-  const z90 = strikeZ(spot, state.p0 ?? ctx.strike, state.sigma, 90);
+  const z90 = strikeZ(spot, state.p0 ?? ctx.strike, state.sigma, state.elapsed);
   let stability = 0;
   if (z30 != null && z60 != null) stability = (z90 - z60) + 0.5 * (z60 - z30);
   else if (z60 != null) stability = z90 - z60;
   const adjustedZ = priced.zScore + clamp(stability, -0.8, 0.8) * 0.18;
-  const probability = clamp(studentDigital({
-    spot: (state.p0 ?? ctx.strike) * Math.exp(adjustedZ * (priced.sigmaRemain || state.sigma * Math.sqrt(3.5))),
-    strike: state.p0 ?? ctx.strike,
-    sigma1m: state.sigma,
-    df: state.df,
-    secondsLeft: state.secondsLeft,
-  }).fairUp, 0.02, 0.98);
+  const probability = clamp(probFromZ(adjustedZ, ctx, state).fairUp, 0.02, 0.98);
   const vote = voteFromProb(probability);
   const confidence = clamp(Math.abs(probability - 0.5) * 1.7, 0.08, 0.95);
-  const rationale = `${vote}: Student-t digital ${(probability * 100).toFixed(1)}% from z90 ${z90.toFixed(2)}, path stability ${stability.toFixed(2)}, GK+EWMA vol ${(state.sigma * 100).toFixed(3)}%, df ${state.df.toFixed(1)}.`;
+  const rationale = `${vote}: TWAP Student-t ${(probability * 100).toFixed(1)}% from z ${z90.toFixed(2)}, path stability ${stability.toFixed(2)}, variance ${priced.varianceSeconds?.toFixed(0)}s, GK+EWMA vol ${(state.sigma * 100).toFixed(3)}%, df ${state.df.toFixed(1)}.`;
   return pack(meta, vote, probability, confidence, weight, rationale, {
     fairUp: probability,
     z90,
@@ -139,7 +146,7 @@ export function microTrajectoryBot(ctx, weight) {
   if (state.closes.length < 32 || !(state.p0 > 0) || !(state.p90 > 0)) {
     return pack(meta, "UP", 0.5, 0.08, weight, "Trajectory sample is short; probability stays near the strike.", { z90: 0 });
   }
-  const z90 = strikeZ(state.p90, state.p0, state.sigma, 90);
+  const z90 = strikeZ(state.p90, state.p0, state.sigma, state.elapsed);
   const v1 = state.p30 > 0 ? Math.log(state.p30 / state.p0) : Math.log(state.p60 / state.p0) * 0.5;
   const v2 = state.p30 > 0 && state.p60 > 0 ? Math.log(state.p60 / state.p30) : Math.log(state.p60 / state.p0) * 0.5;
   const v3 = state.p60 > 0 ? Math.log(state.p90 / state.p60) : 0;
@@ -167,13 +174,7 @@ export function microTrajectoryBot(ctx, weight) {
   let z = z90 + clamp(drift, -1.1, 1.1) * 0.22;
   if (continuing) z += push * 0.08;
   if (fading) z -= push * 0.12;
-  const priced = studentDigital({
-    spot: state.p0 * Math.exp(z * state.sigma * Math.sqrt(1.5)),
-    strike: state.p0,
-    sigma1m: state.sigma,
-    df: state.df,
-    secondsLeft: state.secondsLeft,
-  });
+  const priced = probFromZ(z, ctx, state);
   const probability = priced.fairUp;
   const vote = voteFromProb(probability);
   const confidence = clamp(0.12 + Math.abs(probability - 0.5) * 1.5, 0.08, 0.94);
@@ -201,13 +202,7 @@ export function microTrajectoryBot(ctx, weight) {
 export function smartMoneyBot(ctx, weight) {
   const meta = SPECIALISTS[2];
   const state = marketState(ctx);
-  const fair = studentDigital({
-    spot: ctx.spot ?? state.p90,
-    strike: ctx.strike ?? state.p0,
-    sigma1m: state.sigma,
-    df: state.df,
-    secondsLeft: state.secondsLeft,
-  });
+  const fair = fairDigital(ctx, state);
   const up = ctx.polyUp;
   const down = ctx.polyDown;
   const marketUp = up == null ? null : clamp(up, 0.01, 0.99);
@@ -223,8 +218,8 @@ export function smartMoneyBot(ctx, weight) {
   const evDown = marketDown == null ? null : 1 - fair.fairUp - marketDown;
   let probability = fair.fairUp;
   if (marketUp != null) {
-    const flowTilt = clamp(clobImbalance * 0.08 + topUp * 0.04 + drift * 0.35, -0.12, 0.12);
-    probability = clamp(0.62 * fair.fairUp + 0.38 * marketUp + flowTilt, 0.02, 0.98);
+    const flowTilt = clamp(clobImbalance * 0.012 + topUp * 0.006 + drift * 0.04, -0.015, 0.015);
+    probability = clamp(fair.fairUp + flowTilt, 0.02, 0.98);
   }
   const vote = voteFromProb(probability);
   const confidence = clamp(0.14 + Math.abs(fair.zScore) * 0.16 + Math.abs(divergence) * 0.4, 0.08, 0.95);
@@ -269,7 +264,7 @@ function volumeFlow(candles) {
 export function crossVenueFlowBot(ctx, weight) {
   const meta = SPECIALISTS[3];
   const state = marketState(ctx);
-  const z90 = strikeZ(ctx.spot ?? state.p90, ctx.strike ?? state.p0, state.sigma, 90);
+  const z90 = strikeZ(ctx.spot ?? state.p90, ctx.strike ?? state.p0, state.sigma, state.elapsed);
   const flow = volumeFlow(state.candles);
   const live = Boolean(ctx.venues?.length || ctx.book?.bids?.length || ctx.trades?.length);
   const venueImb = (ctx.venues || []).map((v) => v.imbalance).filter((v) => Number.isFinite(v));
@@ -282,13 +277,7 @@ export function crossVenueFlowBot(ctx, weight) {
   const histScore = clamp(flow.clv * 0.55 + flow.signed * 0.45, -1, 1);
   const flowScore = live ? 0.55 * histScore + 0.45 * liveScore : histScore;
   const z = z90 + flowScore * 0.28;
-  const priced = studentDigital({
-    spot: (ctx.strike ?? state.p0) * Math.exp(z * state.sigma * Math.sqrt(1.5)),
-    strike: ctx.strike ?? state.p0,
-    sigma1m: state.sigma,
-    df: state.df,
-    secondsLeft: state.secondsLeft,
-  });
+  const priced = probFromZ(z, ctx, state);
   const probability = priced.fairUp;
   const vote = voteFromProb(probability);
   const confidence = clamp(0.12 + Math.abs(probability - 0.5) * 1.45 + Math.abs(flowScore) * 0.15, 0.08, 0.93);
@@ -321,7 +310,7 @@ export function volatilityRegimeBot(ctx, weight) {
   const bb = bollingerZ(state.closes, 20);
   const r = rsi(state.closes, 7);
   const wick = wickRatios(state.candles.at(-1));
-  const z90 = strikeZ(ctx.spot ?? state.p90, ctx.strike ?? state.p0, state.sigma, 90);
+  const z90 = strikeZ(ctx.spot ?? state.p90, ctx.strike ?? state.p0, state.sigma, state.elapsed);
   const trendTrust = clamp(0.25 + er * 0.9 + Math.max(ac, 0) * 0.45 + (volRatio > 1.05 ? 0.08 : 0), 0.05, 0.95);
   const reversionTrust = clamp(0.2 + (1 - er) * 0.55 + Math.max(-ac, 0) * 0.5 + (volRatio < 0.9 ? 0.08 : 0), 0.05, 0.95);
   const rejectionUp = wick.upper > 0.55 && wick.body < 0.4;
@@ -338,13 +327,7 @@ export function volatilityRegimeBot(ctx, weight) {
     z = z90 * 0.35;
     mode = blowoffUp ? "fade-up-blowoff" : "fade-down-blowoff";
   }
-  const priced = studentDigital({
-    spot: (ctx.strike ?? state.p0) * Math.exp(z * state.sigma * Math.sqrt(1.5)),
-    strike: ctx.strike ?? state.p0,
-    sigma1m: state.sigma,
-    df: state.df,
-    secondsLeft: state.secondsLeft,
-  });
+  const priced = probFromZ(z, ctx, state);
   const probability = priced.fairUp;
   const vote = voteFromProb(probability);
   const confidence = clamp(0.16 + Math.abs(probability - 0.5) * 1.4 + Math.abs(trendTrust - reversionTrust) * 0.2, 0.08, 0.93);
@@ -393,113 +376,74 @@ export function arbiterBot(ctx, specialists, weights, thresholds, bankroll, meta
   const strike = specialists.find((bot) => bot.id === "strike")?.keyMetrics || {};
   const features = featureVector(ctx, specialists);
   const botProbs = Object.fromEntries(specialists.map((bot) => [bot.id, bot.probability]));
-  const metaPred = predictMeta(features, metaModel, botProbs);
   const strikeProb = botProbs.strike ?? 0.5;
-  const fallbackProb = clamp(
-    0.72 * strikeProb + 0.28 * mean(specialists.map((bot) => bot.probability)),
-    0.02,
-    0.98
-  );
-  const modelProb = metaPred ? metaPred.probUp : fallbackProb;
+  const source = metaModel?.probSource || "strike";
+  const sourceProb = source === "mean"
+    ? specialists.reduce((sum, bot) => sum + bot.probability, 0) / Math.max(specialists.length, 1)
+    : (botProbs[source] ?? strikeProb);
+  const modelProb = calibrateProb(sourceProb, metaModel?.temperature ?? 1);
   const marketUp = ctx.polyUp == null ? null : clamp(ctx.polyUp, 0, 1);
   const marketDown = ctx.polyDown == null ? (marketUp == null ? null : clamp(1 - marketUp, 0, 1)) : clamp(ctx.polyDown, 0, 1);
-  const btcMissing = ctx.spot == null && ctx.strike == null;
-  const oddsMissing = marketUp == null && marketDown == null;
-  const reasons = [];
-  let call = "SKIP";
-  let side = null;
-  if (ctx.marketClosed) reasons.push("Polymarket market is already closed");
-  else if (oddsMissing && btcMissing) reasons.push("Polymarket odds and BTC data are both unavailable");
-  else if (oddsMissing && ctx.allowMissingPrice) {
-    side = Math.abs(modelProb - 0.5) < 1e-6 ? (ctx.spot >= ctx.strike ? "UP" : "DOWN") : modelProb > 0.5 ? "UP" : "DOWN";
-    call = side;
-  } else {
-    if (Math.abs(modelProb - 0.5) < 1e-6) side = ctx.spot != null && ctx.strike != null ? (ctx.spot >= ctx.strike ? "UP" : "DOWN") : "UP";
-    else side = modelProb > 0.5 ? "UP" : "DOWN";
-    call = side;
-  }
-  const entryPrice = call === "UP" ? marketUp : call === "DOWN" ? marketDown : null;
-  if (call !== "SKIP" && !ctx.allowMissingPrice && (entryPrice == null || entryPrice <= 0.01 || entryPrice >= 0.99)) {
-    reasons.push(
-      entryPrice == null
-        ? "Chosen outcome has no executable Polymarket price"
-        : `Chosen outcome price ${(entryPrice * 100).toFixed(1)}¢ is outside the executable range`
-    );
-    call = "SKIP";
-    side = null;
-  }
-  const sideProb = call === "UP" ? modelProb : call === "DOWN" ? 1 - modelProb : 0.5;
-  const edge = entryPrice != null && call !== "SKIP" ? sideProb - entryPrice : null;
-  const confidence = clamp(sideProb, 0, 1);
-  const tier = call === "SKIP" ? null : convictionTier({ sideProb });
-  const coinFlip = sideProb < 0.56;
-
-  let stake = 0;
-  let shares = 0;
-  let sizing = "none";
-  if (call !== "SKIP" && entryPrice) {
-    const probe = Math.min(bankroll, Math.max(Number(thresholds.minProbeUsd ?? 10), bankroll * Number(thresholds.minProbePct ?? 0.001)));
-    const maxPct = clamp(thresholds.maxStakePct ?? 0.02, 0.002, 0.05);
-    const kellyFraction = clamp(thresholds.kellyFraction ?? 0.25, 0.05, 1);
-    if (edge != null && edge > 0.005 && !coinFlip && entryPrice < 0.99 && bankroll > 0) {
-      const fullKelly = edge / Math.max(1 - entryPrice, 0.01);
-      stake = bankroll * kellyFraction * fullKelly;
-      stake = Math.min(Math.max(stake, probe), bankroll * maxPct, bankroll);
-      sizing = "fractional-kelly";
-    } else if (bankroll > 0) {
-      stake = probe;
-      sizing = "probe";
-    }
-    if (!(stake > 0) || !(bankroll > 0)) {
-      call = "SKIP";
-      reasons.push("Paper bankroll cannot fund a stake");
-      stake = 0;
-      shares = 0;
-    } else {
-      shares = stake / entryPrice;
-    }
-  } else if (call !== "SKIP" && ctx.allowMissingPrice) {
-    sizing = "unpriced-direction";
-  }
-
+  const policy = { ...DEFAULT_POLICY, ...(ctx.policy || {}), ...(thresholds?.policy || {}) };
+  if (thresholds?.kellyFraction) policy.kellyFraction = Math.min(policy.kellyFraction, thresholds.kellyFraction);
+  if (thresholds?.maxStakePct) policy.maxStakePct = Math.min(policy.maxStakePct, thresholds.maxStakePct, 0.015);
+  const decision = evaluateSniper({
+    probability: modelProb,
+    zScore: strike.z90 ?? 0,
+    specialists,
+    marketUp,
+    marketDown,
+    spread: ctx.clobSpread ?? 0,
+    policy,
+    bankroll,
+    lossStreak: ctx.lossStreak ?? 0,
+    drawdown: ctx.drawdown ?? 0,
+    marketClosed: Boolean(ctx.marketClosed),
+    feedDown: ctx.spot == null || ctx.strike == null,
+  });
+  const call = decision.call;
+  const sideProb = decision.sideProb;
+  const tier = call === "UP" || call === "DOWN" ? convictionTier({ sideProb }) : null;
   const rationale =
-    call === "SKIP"
-      ? `SKIP / NO BET — ${reasons.join("; ")}.`
-      : `${call} ${tier}-tier locked at calibrated ${(sideProb * 100).toFixed(1)}%, entry ${entryPrice == null ? "n/a" : `${(entryPrice * 100).toFixed(1)}¢`}, edge ${edge == null ? "n/a" : `${(edge * 100).toFixed(1)}%`}, ${sizing} stake ${stake.toFixed(2)}.`;
+    call === "PASS"
+      ? `PASSED — COIN FLIP PROTECTED. ${decision.reasons.join("; ")}.`
+      : call === "SKIP"
+        ? `SKIP / NO BET — ${decision.reasons.join("; ")}.`
+        : `${call} ${tier}-tier locked at calibrated ${(sideProb * 100).toFixed(1)}%, entry ${(decision.entryPrice * 100).toFixed(1)}¢, edge ${(decision.edge * 100).toFixed(1)}%, ${decision.sizing} stake ${decision.stake.toFixed(2)}.`;
 
   return {
     id: "arbiter",
     name: "ChiefArbiterBot",
-    role: "Stacked Meta-Learner, Calibration & Risk",
-    vote: call === "SKIP" ? "ABSTAIN" : call,
+    role: "TWAP Sniper, Calibration & Capital Preservation",
+    vote: call === "UP" || call === "DOWN" ? call : "ABSTAIN",
     call,
     probability: modelProb,
-    confidence,
+    confidence: clamp(sideProb, 0, 1),
     weight: 1,
     rationale,
     keyMetrics: {
-      consensus: blend.consensus,
+      consensus: decision.consensus,
       modelProb,
       sideProb,
-      edge,
-      entryPrice,
-      stake,
-      shares,
-      reasons,
+      edge: decision.edge,
+      entryPrice: decision.entryPrice,
+      stake: decision.stake,
+      shares: decision.shares,
+      reasons: decision.reasons,
       z90: strike.z90 ?? null,
       convictionTier: tier,
-      sizing,
+      sizing: decision.sizing,
       features,
       botProbs,
-      metaUsed: Boolean(metaPred),
+      metaUsed: true,
       trendTrust: specialists.find((bot) => bot.id === "volregime")?.keyMetrics?.trendTrust ?? null,
       reversionTrust: specialists.find((bot) => bot.id === "volregime")?.keyMetrics?.reversionTrust ?? null,
     },
-    skipReason: call === "SKIP" ? reasons.join("; ") : null,
-    stake,
-    shares,
-    entryPrice,
-    edge,
+    skipReason: call === "UP" || call === "DOWN" ? null : decision.reasons.join("; "),
+    stake: decision.stake,
+    shares: decision.shares,
+    entryPrice: decision.entryPrice,
+    edge: decision.edge,
     modelProb,
     convictionTier: tier,
     features,

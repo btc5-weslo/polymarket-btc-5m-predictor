@@ -145,7 +145,7 @@ db.exec(`
 DROP TRIGGER IF EXISTS windows_freeze_prediction;
 CREATE TRIGGER windows_freeze_prediction
 BEFORE UPDATE ON windows
-WHEN OLD.status IN ('locked', 'skipped', 'resolved')
+WHEN OLD.status IN ('locked', 'skipped', 'passed', 'resolved')
  AND (
    IFNULL(NEW.ensemble_call, '') != IFNULL(OLD.ensemble_call, '')
    OR IFNULL(NEW.entry_price, -1) != IFNULL(OLD.entry_price, -1)
@@ -162,7 +162,7 @@ WHEN OLD.status IN ('locked', 'skipped', 'resolved')
    OR IFNULL(NEW.entry_down, -1) != IFNULL(OLD.entry_down, -1)
    OR IFNULL(NEW.conviction_tier, '') != IFNULL(OLD.conviction_tier, '')
    OR (OLD.status = 'resolved' AND NEW.status != 'resolved')
-   OR (OLD.status IN ('locked', 'skipped') AND NEW.status NOT IN ('locked', 'skipped', 'resolved'))
+   OR (OLD.status IN ('locked', 'skipped', 'passed') AND NEW.status NOT IN ('locked', 'skipped', 'passed', 'resolved'))
  )
 BEGIN
   SELECT RAISE(ABORT, 'locked prediction is immutable');
@@ -187,14 +187,14 @@ const DEFAULT_THRESHOLDS = {
   minConsensus: 0.5,
   minFavorite: 0.5,
   probBump: 0.08,
-  kellyFraction: 0.25,
+  kellyFraction: 0.18,
   marketBlend: 0.55,
   minStakePct: 0.004,
-  maxStakePct: 0.02,
+  maxStakePct: 0.008,
   minStake: 1,
   minProbeUsd: 10,
   minProbePct: 0.001,
-  entrySeconds: 90,
+  entrySeconds: 225,
   startingBankroll: 10000,
 };
 
@@ -338,7 +338,7 @@ const FROZEN_PREDICTION_FIELDS = [
 ];
 
 function freezePrediction(current, incoming) {
-  const frozen = current.status === "locked" || current.status === "skipped" || current.status === "resolved";
+  const frozen = current.status === "locked" || current.status === "skipped" || current.status === "passed" || current.status === "resolved";
   if (!frozen) return { ...current, ...incoming };
   const next = { ...current };
   const allowed = [
@@ -346,9 +346,7 @@ function freezePrediction(current, incoming) {
     "title",
     "slug",
     "polymarket_url",
-    "btc_open",
     "btc_close",
-    "btc_open_source",
     "btc_close_source",
     "spot_outcome",
     "poly_outcome",
@@ -466,7 +464,7 @@ export function decorateResolution(row) {
   if (!row) return null;
   const actual = row.actual_outcome || (row.status === "resolved" ? row.outcome : null) || null;
   let isCorrect = null;
-  if (row.status === "resolved" && row.ensemble_call && row.ensemble_call !== "SKIP" && actual) {
+  if (row.status === "resolved" && (row.ensemble_call === "UP" || row.ensemble_call === "DOWN") && actual) {
     isCorrect = row.ensemble_call === actual;
   }
   let source = row.resolution_source;
@@ -494,7 +492,7 @@ export function listWindows(mode, { limit = 80, result = "ALL" } = {}) {
     .prepare("SELECT * FROM windows WHERE mode = ? ORDER BY window_start DESC LIMIT 400")
     .all(mode);
   const filtered =
-    result === "WIN" || result === "LOSS" || result === "SKIP"
+    result === "WIN" || result === "LOSS" || result === "SKIP" || result === "PASS"
       ? rows.filter((r) => gradeLabel(r) === result)
       : rows;
   return filtered.slice(0, limit);
@@ -503,6 +501,7 @@ export function listWindows(mode, { limit = 80, result = "ALL" } = {}) {
 export function gradeLabel(row) {
   if (!row) return "PENDING";
   if (row.ensemble_call === "SKIP" || row.status === "skipped") return "SKIP";
+  if (row.ensemble_call === "PASS" || row.status === "passed") return row.status === "resolved" ? "PASS" : "PASS";
   if (row.status !== "resolved") return row.status === "locked" ? "LOCKED" : "PENDING";
   const actual = row.actual_outcome || row.outcome;
   if (!actual || !row.ensemble_call) return "PENDING";

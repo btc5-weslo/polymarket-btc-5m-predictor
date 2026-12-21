@@ -144,11 +144,12 @@ export default function App() {
     }
   }
 
-  const lockedNow = live?.prediction?.status === "locked" || live?.prediction?.status === "resolved" || live?.prediction?.status === "skipped";
+  const lockedNow = ["locked", "passed", "skipped"].includes(live?.prediction?.status) || (live?.prediction?.status === "resolved" && ["UP", "DOWN", "PASS", "SKIP"].includes(live?.prediction?.ensemble_call));
   const bots = lockedNow && live?.prediction?.votes?.length ? live.prediction.votes : live?.ensemble?.votes || [];
   const elapsed =
     live?.windowStart != null ? Math.max(0, Math.floor(Date.now() / 1000) - live.windowStart) : live?.elapsed ?? null;
-  const lockIn = elapsed == null ? null : Math.max(0, 90 - elapsed);
+  const sniperStatus = live?.sniperStatus || (lockedNow ? "LOCKED" : "WATCHING");
+  const passIn = elapsed == null ? null : Math.max(0, 225 - elapsed);
   const botStats = Object.fromEntries((state?.liveBots || []).map((b) => [b.bot_id, b]));
   const backBotStats = Object.fromEntries((state?.backBots || []).map((b) => [b.bot_id, b]));
 
@@ -179,12 +180,14 @@ export default function App() {
               <a href={live?.url} target="_blank" rel="noreferrer">
                 {live?.slug || "polymarket.com"}
               </a>
-              <span className="chip">{live?.ticker?.source || "spot"} feed</span>
+              <span className="chip">{live?.ticker?.source || "composite"} feed</span>
+              <span className="chip">{live?.btcOpenSource || "twap strike"}</span>
               <span className="chip">Gen {state?.model?.generation ?? "—"}</span>
             </div>
             <div className="price-xl num">{px(live?.btcPrice)}</div>
+            <div className="muted num">Live composite BTC · strike source {live?.btcOpenSource || "pending"}</div>
             <div className={`delta num ${ (live?.delta || 0) >= 0 ? "up" : "down"}`}>
-              {live?.delta == null ? "Strike pending" : `${live.delta >= 0 ? "+" : ""}${px(live.delta)} vs open ${px(live.btcOpen)}`}
+              {live?.delta == null ? "60s TWAP strike pending" : `${live.delta >= 0 ? "+" : ""}${px(live.delta)} vs 60s TWAP strike ${px(live.btcOpen)}`}
             </div>
             <div className="odds-row" style={{ marginTop: 12 }}>
               <span className="chip up">Up {pct(live?.poly?.up)}</span>
@@ -211,23 +214,24 @@ export default function App() {
               </div>
             </div>
             <div style={{ marginTop: 12 }}>
-              {lockedNow ? (
+              {sniperStatus === "LOCKED" ? (
                 <>
-                  <span className="chip locked">LOCKED at 01:30</span>
+                  <span className="chip locked">LOCKED</span>
                   <div className="price-xl num" style={{ fontSize: 28, marginTop: 8 }}>
                     {live?.prediction?.ensemble_call || "—"}
                   </div>
-                  {live?.prediction?.ensemble_call && live.prediction.ensemble_call !== "SKIP" ? (
-                    <div className="muted num">
-                      {((live.prediction.entry_price || 0) * 100).toFixed(1)}¢ · stake {money(live.prediction.stake)} · {live.prediction.conviction_tier || "—"}-tier · confidence {pct(live.prediction.confidence)} · this call stays fixed
-                    </div>
-                  ) : (
-                    <div className="muted">{live?.prediction?.skip_reason || "Last-resort skip"}</div>
-                  )}
+                  <div className="muted num">
+                    {((live.prediction.entry_price || 0) * 100).toFixed(1)}¢ · stake {money(live.prediction.stake)} · {live.prediction.conviction_tier || "—"}-tier · confidence {pct(live.prediction.confidence)} · this call stays fixed
+                  </div>
+                </>
+              ) : sniperStatus.startsWith("PASSED") || sniperStatus === "SKIPPED" ? (
+                <>
+                  <span className="chip skip">{sniperStatus === "SKIPPED" ? "SKIPPED" : "PASSED — COIN FLIP PROTECTED"}</span>
+                  <div className="muted">{live?.prediction?.skip_reason || "No sniper gate cleared before 03:45"}</div>
                 </>
               ) : (
                 <div className="muted num">
-                  Locks in {fmtLockIn(lockIn)} at 01:30 elapsed
+                  WATCHING · sniper window 01:30–03:45 · pass deadline in {fmtLockIn(passIn)}
                 </div>
               )}
             </div>
@@ -246,10 +250,10 @@ export default function App() {
           </div>
         </article>
         <article className="kpi">
-          <div className="label">All-window accuracy</div>
+          <div className="label">Traded accuracy</div>
           <div className="value num">{stats?.traded ? pct(stats?.accuracy) : "—"}</div>
           <div className="sub num">
-            {stats?.wins ?? 0}W / {stats?.losses ?? 0}L · walk-forward val {state?.backtestSummary?.validation?.wins ?? "—"}/{state?.backtestSummary?.validation?.traded ?? "—"} · {pct(state?.backtestSummary?.validation?.accuracy)}
+            {stats?.wins ?? 0}W / {stats?.losses ?? 0}L · passed {stats?.passed ?? 0} · test {state?.backtestSummary?.test?.wins ?? "—"}/{state?.backtestSummary?.test?.traded ?? "—"} · {pct(state?.backtestSummary?.test?.accuracy)}
           </div>
         </article>
         <article className="kpi">
@@ -285,13 +289,13 @@ export default function App() {
           <div className="muted">Live paper bankroll only. Walk-forward equity stays in the backtest ledger and is not mixed into this curve.</div>
         </article>
         <article className="panel">
-          <h3>BTC price vs window strike</h3>
+          <h3>Composite BTC vs 60s TWAP strike</h3>
           <LineChart series={btcSeries} color={ (live?.delta || 0) >= 0 ? "#00B67A" : "#E5484D"} strike={live?.btcOpen} />
-          <div className="muted">1-minute closes from {live?.candleSource || "exchange"} · dashed line is the window open strike.</div>
+          <div className="muted">Live composite BTC against the 60-second TWAP strike ({live?.btcOpenSource || "pending"}). Dashed line is the strike.</div>
         </article>
       </section>
 
-      <h3 className="section-title">{lockedNow ? "6-Bot Team War Room · locked snapshot" : "6-Bot Team War Room · live analysis until 01:30"}</h3>
+      <h3 className="section-title">{lockedNow ? `6-Bot Team War Room · ${sniperStatus}` : "6-Bot Team War Room · watching for a sniper entry"}</h3>
       <section className="bots">
         {bots.map((bot) => {
           const liveAcc = botStats[bot.id];
@@ -328,7 +332,7 @@ export default function App() {
         <div className="tabs">
           <button className={ledgerMode === "live" ? "active" : "ghost"} onClick={() => setLedgerMode("live")}>Live Paper</button>
           <button className={ledgerMode === "backtest" ? "active" : "ghost"} onClick={() => setLedgerMode("backtest")}>Walk-Forward Backtest</button>
-          {["ALL", "WIN", "LOSS", "SKIP"].map((f) => (
+          {["ALL", "WIN", "LOSS", "PASS", "SKIP"].map((f) => (
             <button key={f} className={filter === f ? "active" : "ghost"} onClick={() => setFilter(f)}>{f}</button>
           ))}
         </div>
@@ -362,6 +366,47 @@ export default function App() {
         </div>
       </section>
 
+      <section className="panel" style={{ marginBottom: 14 }}>
+        <h3>3-Way Walk-Forward · Train / Validation / Untouched Test</h3>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Split</th>
+                <th>Traded accuracy</th>
+                <th>Traded / windows</th>
+                <th>Passed</th>
+                <th>Brier</th>
+                <th>PnL</th>
+                <th>Profit factor</th>
+                <th>Max drawdown</th>
+              </tr>
+            </thead>
+            <tbody>
+              {[
+                ["Train", state?.backtestSummary?.train],
+                ["Validation", state?.backtestSummary?.validation],
+                ["Untouched Test", state?.backtestSummary?.test],
+              ].map(([name, row]) => (
+                <tr key={name}>
+                  <td>{name}</td>
+                  <td className="num">{row?.traded ? `${row.wins}/${row.traded} · ${pct(row.accuracy)}` : "—"}</td>
+                  <td className="num">{row ? `${row.traded}/${row.windows}` : "—"}</td>
+                  <td className="num">{row?.passed ?? "—"}</td>
+                  <td className="num">{row?.brier == null ? "—" : row.brier.toFixed(3)}</td>
+                  <td className="num">{row?.pnl == null ? "—" : money(row.pnl)}</td>
+                  <td className="num">{row?.profitFactor == null ? "—" : row.profitFactor.toFixed(2)}</td>
+                  <td className="num">{row?.maxDrawdown == null ? "—" : pct(row.maxDrawdown)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="muted" style={{ marginTop: 8 }}>
+          Policy is chosen on validation only. The test split is scored once. Paper mode stays locked until live traded accuracy is at least 75%.
+        </div>
+      </section>
+
       <section className="lab-grid">
         <article className="panel">
           <h3>Auto-Tuner & Calibration Lab</h3>
@@ -371,8 +416,8 @@ export default function App() {
               <thead>
                 <tr>
                   <th>Bot</th>
-                  <th>Val accuracy</th>
-                  <th>Val Brier</th>
+                  <th>Test accuracy</th>
+                  <th>Test Brier</th>
                   <th>Ensemble weight</th>
                 </tr>
               </thead>
@@ -385,7 +430,7 @@ export default function App() {
                   ["volregime", "VolatilityRegimeBot"],
                   ["arbiter", "ChiefArbiterBot"],
                 ].map(([id, name]) => {
-                  const row = state?.backtestSummary?.validationBots?.[id];
+                  const row = state?.backtestSummary?.testBots?.[id] || state?.backtestSummary?.validationBots?.[id];
                   const weight = id === "arbiter" ? null : state?.model?.weights?.[id];
                   return (
                     <tr key={id}>
@@ -401,20 +446,20 @@ export default function App() {
           </div>
           <div className="muted" style={{ marginBottom: 12 }}>
             {state?.backtestSummary?.arbiterBeatsSpecialists
-              ? "Held-out check: ChiefArbiterBot matches or beats every specialist on validation accuracy and Brier."
-              : "Held-out specialist comparison will appear after the walk-forward run."}
+              ? "Untouched test: ChiefArbiterBot matches or beats every specialist on accuracy and Brier."
+              : "Untouched-test specialist comparison will appear after the walk-forward run."}
           </div>
           <div className="metrics" style={{ marginBottom: 12 }}>
-            <div>Lock time <strong className="num">01:30</strong></div>
-            <div>Min stake <strong className="num">{pct(state?.model?.thresholds?.minStakePct)}</strong></div>
+            <div>Sniper window <strong className="num">01:30–03:45</strong></div>
+            <div>P min <strong className="num">{pct(state?.model?.meta?.policy?.pMin ?? state?.backtestSummary?.policy?.pMin)}</strong></div>
             <div>Max stake <strong className="num">{pct(state?.model?.thresholds?.maxStakePct)}</strong></div>
           </div>
           <div className="chip-row" style={{ marginBottom: 12 }}>
             <button className="primary" disabled={!!busy} onClick={() => post("/api/tune")}>
               Run Auto-Tune Iteration
             </button>
-            <button className="ghost" disabled={!!busy || state?.backtest?.running} onClick={() => post("/api/backtest", { hours: 72, generations: 1 })}>
-              Re-run Walk-Forward
+            <button className="ghost" disabled={!!busy || state?.backtest?.running} onClick={() => post("/api/backtest", { hours: 168 })}>
+              Re-run 7-day Walk-Forward
             </button>
           </div>
           <form
@@ -437,8 +482,8 @@ export default function App() {
             <label>Kelly fraction
               <input className="num" value={settings?.kellyFraction ?? ""} onChange={(e) => setSettings({ ...settings, kellyFraction: e.target.value })} />
             </label>
-            <label>Lock time
-              <input className="num" value="90 seconds" readOnly />
+            <label>Sniper deadline
+              <input className="num" value="225 seconds" readOnly />
             </label>
             <button className="primary" type="submit">Save paper controls</button>
             <button className="ghost" type="button" onClick={() => post("/api/reset-bankroll")}>Reset paper bankroll</button>
@@ -480,7 +525,7 @@ function FragmentRow({ row, open, onToggle }) {
         </td>
         <td><VoteBadge vote={row.ensemble_call || "—"} /></td>
         <td>{row.conviction_tier ? <span className="chip">{row.conviction_tier}</span> : "—"}</td>
-        <td className="num">{row.ensemble_call === "SKIP" || row.entry_price == null ? "—" : `${(row.entry_price * 100).toFixed(1)}¢`}</td>
+        <td className="num">{row.ensemble_call === "SKIP" || row.ensemble_call === "PASS" || row.entry_price == null ? "—" : `${(row.entry_price * 100).toFixed(1)}¢`}</td>
         <td className="num">{row.actual_outcome || "—"}</td>
         <td>
           <span className={`chip ${row.result === "WIN" ? "up" : row.result === "LOSS" ? "down" : "skip"}`}>

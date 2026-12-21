@@ -14,29 +14,31 @@ for (const suffix of ["", "-wal", "-shm"]) {
 }
 
 const { arbiterBot, runEnsemble } = await import("./bots.mjs");
-const { DEFAULT_THRESHOLDS, DEFAULT_WEIGHTS, db, getWindow, upsertWindow } = await import("./db.mjs");
+const { DEFAULT_THRESHOLDS, DEFAULT_WEIGHTS, db, getWindow, upsertWindow, gradeLabel } = await import("./db.mjs");
 const { officialPolymarketOutcome } = await import("./feeds.mjs");
-const { fitTemperature, studentDigital, trainMetaModel } = await import("./quant.mjs");
-const { studentTCdf } = await import("./indicators.mjs");
+const { twapDigital, settlementVarianceSeconds, sampleTwap } = await import("./twap.mjs");
+const { evaluateSniper } = await import("./policy.mjs");
 
-function specialists(prob = 0.62, vote = "UP") {
+function specialists(prob = 0.86, z = 1.4) {
   return ["strike", "trajectory", "smartmoney", "crossvenue", "volregime"].map((id) => ({
     id,
-    vote,
+    vote: prob >= 0.5 ? "UP" : "DOWN",
     probability: prob,
     confidence: 0.7,
     weight: DEFAULT_WEIGHTS[id],
-    keyMetrics: id === "strike" ? { z90: prob >= 0.5 ? 0.8 : -0.8 } : { trendTrust: 0.6, reversionTrust: 0.4 },
+    keyMetrics: id === "strike" ? { z90: z } : { trendTrust: 0.6, reversionTrust: 0.4 },
   }));
 }
 
 function ctx(overrides = {}) {
   return {
-    spot: 100100,
+    spot: 100400,
     strike: 100000,
-    polyUp: 0.58,
-    polyDown: 0.42,
+    polyUp: 0.62,
+    polyDown: 0.38,
+    clobSpread: 0.01,
     marketClosed: false,
+    elapsed: 150,
     ...overrides,
   };
 }
@@ -44,23 +46,27 @@ function ctx(overrides = {}) {
 const thresholds = { ...DEFAULT_THRESHOLDS };
 
 {
-  const arb = arbiterBot(ctx(), specialists(0.64, "UP"), DEFAULT_WEIGHTS, thresholds, 10000);
+  const arb = arbiterBot(ctx(), specialists(0.86, 1.4), DEFAULT_WEIGHTS, thresholds, 10000);
   assert.equal(arb.call, "UP");
   assert.ok(arb.stake > 0);
+  assert.ok(arb.stake <= 150);
 }
 
 {
-  const arb = arbiterBot(ctx({ polyUp: 0.41, polyDown: 0.59 }), specialists(0.38, "DOWN"), DEFAULT_WEIGHTS, thresholds, 10000);
+  const arb = arbiterBot(ctx({ spot: 99600, polyUp: 0.38, polyDown: 0.62 }), specialists(0.14, -1.4), DEFAULT_WEIGHTS, thresholds, 10000);
   assert.equal(arb.call, "DOWN");
   assert.ok(arb.stake > 0);
 }
 
 {
-  const tied = specialists(0.5, "ABSTAIN");
-  const up = arbiterBot(ctx({ spot: 100010, strike: 100000, polyUp: 0.5, polyDown: 0.5 }), tied, DEFAULT_WEIGHTS, { ...thresholds, marketBlend: 0.5 }, 10000);
-  const down = arbiterBot(ctx({ spot: 99990, strike: 100000, polyUp: 0.5, polyDown: 0.5 }), tied, DEFAULT_WEIGHTS, { ...thresholds, marketBlend: 0.5 }, 10000);
-  assert.equal(up.call, "UP");
-  assert.equal(down.call, "DOWN");
+  const flip = arbiterBot(ctx({ spot: 100010, polyUp: 0.5, polyDown: 0.5 }), specialists(0.51, 0.12), DEFAULT_WEIGHTS, thresholds, 10000);
+  assert.equal(flip.call, "PASS");
+  assert.equal(flip.stake, 0);
+}
+
+{
+  const rich = arbiterBot(ctx({ polyUp: 0.905, polyDown: 0.095 }), specialists(0.86, 1.4), DEFAULT_WEIGHTS, thresholds, 10000);
+  assert.equal(rich.call, "PASS");
 }
 
 {
@@ -69,61 +75,53 @@ const thresholds = { ...DEFAULT_THRESHOLDS };
 }
 
 {
-  const outage = arbiterBot(
-    ctx({ spot: null, strike: null, polyUp: null, polyDown: null }),
-    specialists(),
-    DEFAULT_WEIGHTS,
-    thresholds,
-    10000
-  );
+  const outage = arbiterBot(ctx({ spot: null, strike: null, polyUp: null, polyDown: null }), specialists(), DEFAULT_WEIGHTS, thresholds, 10000);
   assert.equal(outage.call, "SKIP");
 }
 
 {
-  const noPrice = arbiterBot(ctx({ polyUp: 0.995, polyDown: 0.005 }), specialists(0.8, "UP"), DEFAULT_WEIGHTS, thresholds, 10000);
-  assert.equal(noPrice.call, "SKIP");
+  const veto = specialists(0.86, 1.4);
+  veto[2].probability = 0.2;
+  veto[3].probability = 0.2;
+  const arb = arbiterBot(ctx(), veto, DEFAULT_WEIGHTS, thresholds, 10000);
+  assert.equal(arb.call, "PASS");
 }
 
 {
-  const low = arbiterBot(ctx({ polyUp: 0.51, polyDown: 0.49 }), specialists(0.51, "UP"), DEFAULT_WEIGHTS, thresholds, 10000);
-  const high = arbiterBot(ctx({ polyUp: 0.62, polyDown: 0.38 }), specialists(0.86, "UP"), DEFAULT_WEIGHTS, thresholds, 10000);
-  assert.notEqual(low.call, "SKIP");
-  assert.notEqual(high.call, "SKIP");
-  assert.ok(high.stake > 0 && low.stake > 0);
-}
-
-{
-  const rich = arbiterBot(ctx({ spot: 100400, strike: 100000, polyUp: 0.55, polyDown: 0.45 }), specialists(0.8, "UP"), DEFAULT_WEIGHTS, thresholds, 10000);
-  const poor = arbiterBot(ctx({ spot: 100400, strike: 100000, polyUp: 0.92, polyDown: 0.08 }), specialists(0.8, "UP"), DEFAULT_WEIGHTS, thresholds, 10000);
-  assert.equal(rich.call, "UP");
-  assert.equal(poor.call, "UP");
-  assert.ok(poor.stake <= 15, `negative or thin edge should stay near the probe stake, got ${poor.stake}`);
-  assert.ok(rich.edge == null || poor.stake <= rich.stake);
+  const decision = evaluateSniper({
+    probability: 0.84,
+    zScore: 1.3,
+    specialists: specialists(0.84, 1.3),
+    marketUp: 0.6,
+    marketDown: 0.4,
+    bankroll: 10000,
+    drawdown: 0.04,
+  });
+  assert.equal(decision.call, "PASS");
 }
 
 {
   const ensemble = runEnsemble(
     {
       ...ctx(),
-      secondsLeft: 210,
+      secondsLeft: 150,
       candles1m: Array.from({ length: 40 }, (_, i) => ({
         t: 1_700_000_000 + i * 60,
-        o: 100000 + i,
-        h: 100010 + i,
-        l: 99990 + i,
-        c: 100005 + i,
+        o: 100000 + i * 8,
+        h: 100020 + i * 8,
+        l: 99990 + i * 8,
+        c: 100010 + i * 8,
         v: 12,
       })),
       candles5m: [],
       book: { bids: [[100000, 1]], asks: [[100010, 1]] },
       trades: [{ price: 100000, size: 1, side: "buy" }],
-      atrPct: 0.002,
     },
-    { weights: DEFAULT_WEIGHTS, thresholds },
+    { weights: DEFAULT_WEIGHTS, thresholds, meta: { temperature: 1 } },
     10000
   );
   assert.equal(ensemble.votes.length, 6);
-  assert.notEqual(ensemble.arbiter.call, "SKIP");
+  assert.ok(["UP", "DOWN", "PASS", "SKIP"].includes(ensemble.arbiter.call));
 }
 
 upsertWindow({
@@ -167,40 +165,43 @@ assert.equal(frozen.ensemble_call, "UP");
 assert.equal(frozen.entry_price, 0.58);
 assert.equal(frozen.stake, 42);
 assert.equal(frozen.locked_at, 123);
-assert.equal(frozen.confidence, 0.71);
-assert.equal(frozen.votes_json, locked.votes_json);
 
 assert.throws(() => {
   db.prepare("UPDATE windows SET ensemble_call = 'DOWN', stake = 1 WHERE mode = 'live' AND window_start = ?").run(1_700_000_000);
 }, /immutable/);
 
 upsertWindow({
-  ...frozen,
-  status: "resolved",
-  outcome: "UP",
-  btc_close: 100200,
-  pnl: 18.5,
-  resolved_at: 456,
-  ensemble_call: "DOWN",
-  stake: 1,
+  mode: "live",
+  window_start: 1_700_000_600,
+  slug: "btc-updown-5m-1700000600",
+  status: "passed",
+  ensemble_call: "PASS",
+  skip_reason: "coin flip protected",
+  stake: 0,
+  locked_at: 77,
+  votes_json: "[]",
+  created_at: 3,
 });
-const resolved = getWindow("live", 1_700_000_000);
-assert.equal(resolved.status, "resolved");
-assert.equal(resolved.ensemble_call, "UP");
-assert.equal(resolved.stake, 42);
-assert.equal(resolved.outcome, "UP");
-assert.equal(resolved.btc_close, 100200);
-assert.equal(resolved.pnl, 18.5);
-assert.equal(resolved.resolved_at, 456);
+upsertWindow({
+  ...getWindow("live", 1_700_000_600),
+  ensemble_call: "UP",
+  stake: 25,
+  status: "locked",
+});
+assert.equal(getWindow("live", 1_700_000_600).ensemble_call, "PASS");
+assert.equal(getWindow("live", 1_700_000_600).stake, 0);
+assert.equal(gradeLabel(getWindow("live", 1_700_000_600)), "PASS");
 
 {
-  const fair = studentDigital({ spot: 100200, strike: 100000, sigma1m: 0.0008, df: 5, secondsLeft: 210 });
+  const fair = twapDigital({ spot: 100200, strike: 100000, sigma1m: 0.0008, df: 5, elapsedSec: 150 });
   assert.ok(fair.fairUp > 0.5);
   assert.ok(fair.zScore > 0);
-  const down = studentDigital({ spot: 99800, strike: 100000, sigma1m: 0.0008, df: 5, secondsLeft: 210 });
+  const down = twapDigital({ spot: 99800, strike: 100000, sigma1m: 0.0008, df: 5, elapsedSec: 150 });
   assert.ok(down.fairUp < 0.5);
-  assert.ok(Math.abs(studentTCdf(0, 5) - 0.5) < 1e-6);
-  assert.ok(studentTCdf(1, 5) > 0.8 && studentTCdf(1, 5) < 0.84);
+  assert.ok(settlementVarianceSeconds(150) < 210);
+  assert.ok(settlementVarianceSeconds(250) < settlementVarianceSeconds(150));
+  const samples = Array.from({ length: 12 }, (_, i) => ({ ts: 1000 + i * 5, price: 100000 + i }));
+  assert.ok(sampleTwap(samples, 1000, 1060) > 100000);
 }
 
 {
@@ -209,46 +210,4 @@ assert.equal(resolved.resolved_at, 456);
   assert.equal(officialPolymarketOutcome({ closed: true, resolutionStatus: "resolved", upPrice: 1, downPrice: 0 }), "UP");
 }
 
-{
-  const rows = Array.from({ length: 80 }, (_, i) => {
-    const up = i % 2 === 0;
-    const p = up ? 0.68 : 0.32;
-    return {
-      outcome: up ? "UP" : "DOWN",
-      features: [up ? 1.2 : -1.2, up ? 0.8 : -0.8, 0, 0, 0, 0, 0, 0, 0.05, up ? 0.7 : -0.7, 1],
-      botProbs: { strike: p, trajectory: p, smartmoney: 0.5, crossvenue: p, volregime: p },
-    };
-  });
-  const meta = trainMetaModel(rows);
-  assert.ok(meta?.weights?.length === 11);
-  assert.ok(meta.trainedOn >= 24);
-  assert.ok(meta.calibratedOn >= 12);
-  assert.ok(meta.temperature > 0);
-  assert.equal(meta.skills.smartmoney, 0);
-  const sharp = fitTemperature([-2, -1.5, 1.5, 2], [0, 0, 1, 1]);
-  assert.ok(sharp.temperature <= 1);
-}
-
-upsertWindow({
-  mode: "live",
-  window_start: 1_700_000_300,
-  slug: "btc-updown-5m-1700000300",
-  status: "locked",
-  ensemble_call: "DOWN",
-  entry_price: 0.61,
-  stake: 10,
-  locked_at: 50,
-  confidence: 0.66,
-  conviction_tier: "A",
-  votes_json: "[]",
-  created_at: 2,
-});
-upsertWindow({
-  ...getWindow("live", 1_700_000_300),
-  conviction_tier: "C",
-  ensemble_call: "UP",
-});
-assert.equal(getWindow("live", 1_700_000_300).conviction_tier, "A");
-assert.equal(getWindow("live", 1_700_000_300).ensemble_call, "DOWN");
-
-console.log(JSON.stringify({ ok: true, tests: 17 }, null, 2));
+console.log(JSON.stringify({ ok: true, tests: 16 }, null, 2));

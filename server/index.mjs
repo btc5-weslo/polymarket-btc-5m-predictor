@@ -58,7 +58,7 @@ app.post("/api/tune", async (_req, res) => {
 
 app.post("/api/backtest", async (req, res) => {
   try {
-    const hours = Number(req.body?.hours || 72);
+    const hours = Number(req.body?.hours || 168);
     const generations = Number(req.body?.generations || 5);
     runWalkForward({ hours, generations }).catch(() => {});
     res.json({ ok: true, started: true, state: getPublicState() });

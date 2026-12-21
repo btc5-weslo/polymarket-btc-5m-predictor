@@ -37,12 +37,17 @@ import {
   fetchTicker,
   fetchTrades,
   fetchVenueTape,
+  fetchVenueCandles,
+  fetchKrakenMarks,
   slugFor,
   windowStartUnix,
 } from "./feeds.mjs";
 import { brier } from "./indicators.mjs";
-import { arbiterBot, runEnsemble } from "./bots.mjs";
-import { SPECIALIST_IDS, featureVector, predictMeta, skillWeights, trainMetaModel } from "./quant.mjs";
+import { runEnsemble } from "./bots.mjs";
+import { SPECIALIST_IDS, skillWeights } from "./quant.mjs";
+import { DEFAULT_POLICY, ENTRY_SECONDS } from "./policy.mjs";
+import { compositeMinuteTwap, sampleTwap, tradeTwap } from "./twap.mjs";
+import { runSniperWalkForward } from "./walkforward.mjs";
 
 const state = {
   startedAt: Date.now(),
@@ -65,11 +70,14 @@ const state = {
 let model = loadModel();
 let bankroll = Number(getSetting("bankroll", model.thresholds.startingBankroll));
 export const LOCK_AT_SECONDS = 90;
+export const PASS_AT_SECONDS = 225;
 let loopTimer = null;
 let ticking = false;
 const pathSamples = new Map();
 const OFFICIAL_WAIT_SEC = 480;
-const BACKTEST_RULES = "six-bot-strike-stack-72h-asof-residual-loo";
+const BACKTEST_RULES = "twap-sniper-7d-3way-v1";
+const twapSamples = [];
+let venueCandleCache = { at: 0, venues: null };
 
 function nowSec() {
   return Math.floor(Date.now() / 1000);
@@ -79,10 +87,12 @@ function applySettingsToModel() {
   const maxStakePct = Number(getSetting("maxStakePct", model.thresholds.maxStakePct));
   const kellyFraction = Number(getSetting("kellyFraction", model.thresholds.kellyFraction));
   const startingBankroll = Number(getSetting("startingBankroll", model.thresholds.startingBankroll));
-  model.thresholds.entrySeconds = LOCK_AT_SECONDS;
-  model.thresholds.maxStakePct = maxStakePct;
-  model.thresholds.kellyFraction = kellyFraction;
+  model.thresholds.entrySeconds = PASS_AT_SECONDS;
+  model.thresholds.maxStakePct = Math.min(maxStakePct || DEFAULT_POLICY.maxStakePct, 0.015);
+  model.thresholds.kellyFraction = Math.min(0.25, Math.max(0.15, kellyFraction || DEFAULT_POLICY.kellyFraction));
   model.thresholds.startingBankroll = startingBankroll;
+  model.policy = { ...DEFAULT_POLICY, ...(model.policy || {}), ...(model.meta?.policy || {}) };
+  model.thresholds.policy = model.policy;
 }
 
 function spotOutcome(open, close) {
@@ -91,7 +101,7 @@ function spotOutcome(open, close) {
 }
 
 function paperPnl(call, outcome, stake, shares) {
-  if (call === "SKIP" || !stake) return 0;
+  if ((call !== "UP" && call !== "DOWN") || !stake) return 0;
   if (call === outcome) return shares * 1 - stake;
   return -stake;
 }
@@ -103,6 +113,36 @@ async function safe(label, fn) {
     state.feedErrors = [`${label}: ${err.message}`, ...state.feedErrors].slice(0, 8);
     return null;
   }
+}
+
+function rememberTwap(price) {
+  const ts = nowSec();
+  if (price > 0) twapSamples.push({ ts, price });
+  while (twapSamples.length && twapSamples[0].ts < ts - 420) twapSamples.shift();
+}
+
+async function venueCandles() {
+  if (venueCandleCache.venues && Date.now() - venueCandleCache.at < 45000) return venueCandleCache.venues;
+  const pack = await fetchVenueCandles({ lookbackSec: 4 * 3600 });
+  venueCandleCache = { at: Date.now(), venues: pack.venues };
+  return pack.venues;
+}
+
+function liveRisk() {
+  const rows = allResolved("live").filter((row) => row.ensemble_call === "UP" || row.ensemble_call === "DOWN");
+  let lossStreak = 0;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const outcome = rows[i].actual_outcome || rows[i].outcome;
+    if (rows[i].ensemble_call === outcome) break;
+    lossStreak += 1;
+  }
+  const start = Number(getSetting("startingBankroll", 10000));
+  const equity = listEquity("live");
+  let peak = start;
+  for (const point of equity) peak = Math.max(peak, point.bankroll);
+  peak = Math.max(peak, bankroll);
+  const drawdown = peak > 0 ? (peak - bankroll) / start : 0;
+  return { lossStreak, drawdown };
 }
 
 function rememberPath(windowStart, elapsed, spot, strike, candles) {
@@ -124,11 +164,12 @@ function rememberPath(windowStart, elapsed, spot, strike, candles) {
 async function refreshLiveMarket() {
   const windowStart = windowStartUnix();
   const secondsLeft = windowStart + 300 - nowSec();
-  const [tape, candles1m, candles5m, event] = await Promise.all([
+  const [tape, candles1m, candles5m, event, previous] = await Promise.all([
     safe("venues", fetchVenueTape),
     safe("candles1m", () => fetchCandles({ granularity: 60, lookbackSec: 6 * 3600 })),
     safe("candles5m", () => fetchCandles({ granularity: 300, lookbackSec: 24 * 3600 })),
     safe("polymarket", () => fetchPolymarketEvent(windowStart)),
+    safe("polymarket-prev", () => fetchPolymarketEvent(windowStart - 300)),
   ]);
   const ticker = tape?.ticker || (await safe("ticker", fetchTicker));
   const book = tape?.book || (await safe("book", fetchSpotBook));
@@ -155,26 +196,62 @@ async function refreshLiveMarket() {
   }
 
   const existing = getWindow("live", windowStart);
-  let btcOpen = existing?.btc_open ?? null;
-  let btcOpenSource = existing?.btc_open_source ?? null;
-  const candleOpen = candles1m?.candles ? candleAt(candles1m.candles, windowStart) : null;
-  if (btcOpen == null && candleOpen) {
-    btcOpen = candleOpen.o;
-    btcOpenSource = `${candles1m.source}-1m-open`;
+  const frozenStrike = existing && ["locked", "passed", "skipped", "resolved"].includes(existing.status);
+  let btcOpen = frozenStrike ? existing.btc_open : null;
+  let btcOpenSource = frozenStrike ? existing.btc_open_source : null;
+  const spot = tape?.medianSpot ?? ticker?.price ?? null;
+  rememberTwap(spot);
+  if (!frozenStrike && event?.priceToBeat > 0) {
+    btcOpen = event.priceToBeat;
+    btcOpenSource = "polymarket-chainlink-priceToBeat";
   }
-  if (btcOpen == null && ticker?.price && nowSec() - windowStart <= 8) {
-    btcOpen = ticker.price;
-    btcOpenSource = `${ticker.source}-ticker`;
+  if (!frozenStrike && btcOpen == null && previous?.finalPrice > 0) {
+    btcOpen = previous.finalPrice;
+    btcOpenSource = "polymarket-chainlink-prior-final";
+  }
+  if (!frozenStrike && btcOpen == null) {
+    const sampled = sampleTwap(twapSamples, windowStart - 60, windowStart);
+    if (sampled > 0) {
+      btcOpen = sampled;
+      btcOpenSource = "composite-sample-twap";
+    }
+  }
+  if (!frozenStrike && btcOpen == null) {
+    const marks = await safe("kraken-twap", () => fetchKrakenMarks(windowStart, [0]));
+    const krakenTwap = marks ? tradeTwap(marks.trades, windowStart - 60, windowStart) : null;
+    if (krakenTwap > 0) {
+      btcOpen = krakenTwap;
+      btcOpenSource = "kraken-trade-twap";
+    }
+  }
+  if (!frozenStrike && btcOpen == null) {
+    const venues = await safe("venue-candles", venueCandles);
+    const composite = venues ? compositeMinuteTwap(venues, windowStart) : null;
+    if (composite?.price > 0) {
+      btcOpen = composite.price;
+      btcOpenSource = composite.source;
+    }
+  }
+  if (!frozenStrike && btcOpen == null && existing?.btc_open != null) {
+    btcOpen = existing.btc_open;
+    btcOpenSource = existing.btc_open_source;
   }
 
   const c1 = candles1m?.candles || [];
-  const spot = tape?.medianSpot ?? ticker?.price ?? null;
   const elapsedNow = nowSec() - windowStart;
   const path = rememberPath(windowStart, elapsedNow, spot, btcOpen, c1);
+  const risk = liveRisk();
+  const partialRows = twapSamples.filter((sample) => sample.ts >= windowStart + 240 && sample.ts <= nowSec());
+  const partialTwap = elapsedNow >= 240 ? sampleTwap(partialRows, windowStart + 240, nowSec()) : null;
   const ctx = {
     windowStart,
     spot,
     strike: btcOpen,
+    elapsed: elapsedNow,
+    partialTwap,
+    policy: model.policy || DEFAULT_POLICY,
+    lossStreak: risk.lossStreak,
+    drawdown: risk.drawdown,
     secondsLeft,
     candles1m: c1,
     candles5m: candles5m?.candles || [],
@@ -233,6 +310,14 @@ async function refreshLiveMarket() {
     ensemble,
     elapsed: nowSec() - windowStart,
     lockAtSeconds: LOCK_AT_SECONDS,
+    passAtSeconds: PASS_AT_SECONDS,
+    sniperStatus: existing?.status === "locked" || existing?.status === "resolved" && (existing.ensemble_call === "UP" || existing.ensemble_call === "DOWN")
+      ? "LOCKED"
+      : existing?.status === "passed" || existing?.ensemble_call === "PASS"
+        ? "PASSED — COIN FLIP PROTECTED"
+        : existing?.status === "skipped" || existing?.ensemble_call === "SKIP"
+          ? "SKIPPED"
+          : "WATCHING",
     prediction: existing
       ? {
           status: existing.status,
@@ -263,7 +348,7 @@ async function refreshLiveMarket() {
       poly_down: downMid,
       created_at: Date.now(),
     });
-  } else if (existing.btc_open == null && btcOpen != null) {
+  } else if (!frozenStrike && btcOpen != null && (existing.btc_open !== btcOpen || existing.btc_open_source !== btcOpenSource)) {
     upsertWindow({ ...existing, btc_open: btcOpen, btc_open_source: btcOpenSource, title: state.live.title });
   }
 
@@ -272,32 +357,36 @@ async function refreshLiveMarket() {
 
 async function lockPrediction(live) {
   const row = getWindow("live", live.windowStart);
-  if (!row || row.locked_at || row.status === "locked" || row.status === "resolved" || row.status === "skipped") return;
+  if (!row || row.locked_at || row.status === "locked" || row.status === "resolved" || row.status === "skipped" || row.status === "passed") return;
   if (live.windowStart !== windowStartUnix()) return;
   const elapsed = nowSec() - live.windowStart;
   if (elapsed < LOCK_AT_SECONDS) return;
   const arb = live.ensemble?.arbiter;
   if (!arb) return;
   if (elapsed >= 300) return;
-  const call = arb.call;
-  const skipReason = arb.skipReason;
+  const wantsTrade = arb.call === "UP" || arb.call === "DOWN";
+  const officialStrike = String(live.btcOpenSource || "").startsWith("polymarket-chainlink");
+  if (wantsTrade && !officialStrike && elapsed < 180) return;
+  if (!wantsTrade && elapsed < PASS_AT_SECONDS) return;
+  const call = wantsTrade ? arb.call : arb.call === "SKIP" ? "SKIP" : "PASS";
+  const skipReason = wantsTrade ? null : arb.skipReason || "coin flip protected";
   upsertWindow({
     ...row,
-    status: call === "SKIP" ? "skipped" : "locked",
+    status: call === "SKIP" ? "skipped" : call === "PASS" ? "passed" : "locked",
     btc_open: live.btcOpen ?? row.btc_open,
     btc_open_source: live.btcOpenSource ?? row.btc_open_source,
     poly_up: live.poly?.up ?? row.poly_up,
     poly_down: live.poly?.down ?? row.poly_down,
-    entry_up: call === "SKIP" ? null : live.poly?.up ?? null,
-    entry_down: call === "SKIP" ? null : live.poly?.down ?? null,
+    entry_up: wantsTrade ? live.poly?.up ?? null : null,
+    entry_down: wantsTrade ? live.poly?.down ?? null : null,
     ensemble_call: call,
     skip_reason: skipReason,
     confidence: arb.confidence,
-    edge: call === "SKIP" ? null : arb.edge,
+    edge: wantsTrade ? arb.edge : null,
     model_prob: arb.modelProb,
-    stake: call === "SKIP" ? 0 : arb.stake,
-    entry_price: call === "SKIP" ? null : arb.entryPrice,
-    shares: call === "SKIP" ? 0 : arb.shares,
+    stake: wantsTrade ? arb.stake : 0,
+    entry_price: wantsTrade ? arb.entryPrice : null,
+    shares: wantsTrade ? arb.shares : 0,
     generation: model.generation,
     votes_json: JSON.stringify(live.ensemble.votes),
     rationale: arb.rationale,
@@ -348,10 +437,10 @@ async function resolveWindow(windowStart) {
   const outcomeSource = resolutionSource;
   if (!outcome) return row;
 
-  const call = row.ensemble_call || "SKIP";
+  const call = row.ensemble_call || "PASS";
   const pnl = paperPnl(call, outcome, row.stake || 0, row.shares || 0);
-  const isCorrect = call === "SKIP" ? null : call === outcome ? 1 : 0;
-  if (call !== "SKIP" && row.status === "locked") {
+  const isCorrect = call === "UP" || call === "DOWN" ? (call === outcome ? 1 : 0) : null;
+  if ((call === "UP" || call === "DOWN") && row.status === "locked") {
     bankroll += pnl;
     setSetting("bankroll", bankroll.toFixed(4));
     insertEquity("live", bankroll, bankroll - model.thresholds.startingBankroll);
@@ -359,7 +448,7 @@ async function resolveWindow(windowStart) {
 
   const votes = row.votes_json ? JSON.parse(row.votes_json) : [];
   for (const vote of votes) {
-    const mapped = vote.id === "arbiter" ? (vote.call === "SKIP" ? "SKIP" : vote.call) : vote.vote;
+    const mapped = vote.id === "arbiter" ? (vote.call === "UP" || vote.call === "DOWN" ? vote.call : "SKIP") : vote.vote;
     recordBotResult("live", vote.id, mapped, outcome, vote.probability);
   }
 
@@ -406,6 +495,7 @@ export function computeModeStats(mode) {
     return sum + brier(upProb, outcomeOf(r) === "UP");
   }, 0);
   const skips = rows.filter((r) => r.ensemble_call === "SKIP" || r.status === "skipped");
+  const passed = rows.filter((r) => r.ensemble_call === "PASS" || r.status === "passed");
   const pnl = traded.reduce((a, r) => a + (r.pnl || 0), 0);
   const grossWin = wins.reduce((a, r) => a + Math.max(0, r.pnl || 0), 0);
   const grossLoss = Math.abs(losses.reduce((a, r) => a + Math.min(0, r.pnl || 0), 0));
@@ -423,6 +513,7 @@ export function computeModeStats(mode) {
     windows: rows.length,
     traded: traded.length,
     skipped: skips.length,
+    passed: passed.length,
     wins: wins.length,
     losses: losses.length,
     accuracy,
@@ -492,12 +583,12 @@ export async function runAutoTune(reason = "manual") {
     }
     const nextWeights = skillWeights(skills);
 
-    const nextThresholds = { ...model.thresholds, entrySeconds: LOCK_AT_SECONDS };
+    const nextThresholds = { ...model.thresholds, entrySeconds: PASS_AT_SECONDS };
     const live = computeModeStats("live");
     const focus = live.traded >= 12 ? live : computeModeStats("backtest");
     if (focus.pnl != null && focus.traded >= 12) {
       const nextMax = focus.pnl < 0 ? (nextThresholds.maxStakePct || 0.02) * 0.9 : (nextThresholds.maxStakePct || 0.02) * 1.05;
-      nextThresholds.maxStakePct = Math.max(0.008, Math.min(0.04, nextMax));
+      nextThresholds.maxStakePct = Math.max(0.008, Math.min(0.015, nextMax));
       nextThresholds.minStakePct = Math.max(
         0.002,
         Math.min(nextThresholds.maxStakePct * 0.4, nextThresholds.minStakePct || 0.004)
@@ -543,6 +634,8 @@ function snapshotModel() {
           calibratedOn: model.meta.calibratedOn,
           calibration: model.meta.calibration || null,
           temperature: model.meta.temperature ?? null,
+          policy: model.meta.policy || model.policy || null,
+          probSource: model.meta.probSource || null,
           skills: model.meta.skills || null,
           blend: model.meta.blend || null,
         }
@@ -623,169 +716,40 @@ async function mapPool(items, limit, fn) {
   return out;
 }
 
-export async function runWalkForward({ hours = 72, generations = 1 } = {}) {
+export async function runWalkForward({ hours = 168 } = {}) {
   if (state.backtest.running) return { ok: false, message: "Backtest already running" };
-  state.backtest = { running: true, progress: 0.02, message: "Fetching historical BTC candles", error: null };
+  state.backtest = { running: true, progress: 0.02, message: "Fetching 7-day Polymarket and BTC history", error: null };
   try {
     applySettingsToModel();
-    const lookbackSec = hours * 3600 + 3600;
-    const c1 = await fetchCandles({ granularity: 60, lookbackSec });
-    const c5 = await fetchCandles({ granularity: 300, lookbackSec });
-    state.backtest.progress = 0.12;
-    state.backtest.message = "Building 5-minute windows";
-
-    const end = windowStartUnix() - 300;
-    const start = end - hours * 3600;
-    const starts = [];
-    for (let t = start - (start % 300); t <= end; t += 300) starts.push(t);
-
-    const candleMap = new Map(c1.candles.map((c) => [c.t, c]));
-    const windows = [];
-    for (const windowStart of starts) {
-      const openC = candleMap.get(windowStart);
-      const closeC = candleMap.get(windowStart + 240);
-      if (!openC || !closeC) continue;
-      windows.push({
-        windowStart,
-        open: openC.o,
-        close: closeC.c,
-        spotOutcome: spotOutcome(openC.o, closeC.c),
-      });
-    }
-
-    state.backtest.message = `Fetching Polymarket resolutions for ${windows.length} windows`;
-    await mapPool(windows, 3, async (w, idx) => {
-      try {
-        const event = await fetchPolymarketEvent(w.windowStart);
-        w.event = event;
-        w.polyOutcome = event.polyOutcome;
-        w.title = event.title;
-        if (event.upTokenId) {
-          const entryTs = w.windowStart + LOCK_AT_SECONDS;
-          const [entryUp, entryDown, openUp] = await Promise.all([
-            fetchPriceAsOf(event.upTokenId, entryTs),
-            event.downTokenId ? fetchPriceAsOf(event.downTokenId, entryTs) : Promise.resolve(null),
-            fetchPriceAsOf(event.upTokenId, w.windowStart),
-          ]);
-          w.entryUp = entryUp;
-          w.entryDown = entryDown ?? (entryUp != null ? 1 - entryUp : null);
-          w.openUp = openUp;
-          w.official = Boolean(event.polyOutcome);
-        }
-      } catch (err) {
-        w.fetchError = err.message;
-      }
-      try {
-        const path = await fetchWindowPath(w.windowStart);
-        if (path?.p90) {
-          w.spot90 = path.p90;
-          w.spot90Source = path.source;
-          w.p30 = path.p30;
-          w.p60 = path.p60;
-        } else {
-          const spot90 = await fetchSpotAt(w.windowStart + LOCK_AT_SECONDS);
-          if (spot90?.price) {
-            w.spot90 = spot90.price;
-            w.spot90Source = spot90.source;
-          }
-        }
-      } catch (err) {
-        w.spot90Error = err.message;
-      }
-      if (idx % 8 === 0) {
-        state.backtest.progress = 0.12 + 0.38 * (idx / windows.length);
-        await new Promise((resolve) => setImmediate(resolve));
-      }
-    });
-
-    clearMode("backtest");
-    resetBotStats("backtest");
-    insertEquity("backtest", model.thresholds.startingBankroll, 0);
-
-    const usable = windows.filter((w) => w.spotOutcome);
-    const split = Math.max(12, Math.floor(usable.length * 0.75));
-    const train = usable.slice(0, split);
-    const validation = usable.slice(split);
-
-    let current = {
+    const modelBase = {
       generation: model.generation,
       weights: { ...DEFAULT_WEIGHTS },
       thresholds: {
         ...DEFAULT_THRESHOLDS,
-        entrySeconds: LOCK_AT_SECONDS,
         startingBankroll: model.thresholds.startingBankroll,
-        maxStakePct: model.thresholds.maxStakePct,
-        kellyFraction: model.thresholds.kellyFraction,
+        maxStakePct: Math.min(model.thresholds.maxStakePct || DEFAULT_POLICY.maxStakePct, 0.015),
+        kellyFraction: model.thresholds.kellyFraction || DEFAULT_POLICY.kellyFraction,
       },
+      policy: { ...DEFAULT_POLICY },
+      meta: { temperature: 1 },
     };
-
-    state.backtest.message = "Fitting walk-forward logistic meta-model on train windows only";
-    state.backtest.progress = 0.55;
-    const rawTrain = await simulateWindows(train, current, c1.candles, c5.candles, "train");
-    const metaModel = trainMetaModel(rawTrain);
-    current = {
-      ...current,
-      generation: model.generation + 1,
-      meta: metaModel,
-      weights: skillWeights(metaModel?.skills),
-    };
-    insertTuning({
-      mode: "backtest",
-      generation: current.generation,
-      ts: Date.now(),
-      reason: "Walk-forward logistic meta-model and Platt calibration fit on train windows only",
-      diff_json: JSON.stringify({ trainedOn: metaModel?.trainedOn ?? 0, calibratedOn: metaModel?.calibratedOn ?? 0 }),
-      before_accuracy: metricsFromRows(rawTrain).accuracy,
-      after_accuracy: null,
-      before_pnl: metricsFromRows(rawTrain).pnl,
-      after_pnl: null,
-      before_json: JSON.stringify(snapshotLike(current)),
-      after_json: JSON.stringify({ meta: Boolean(metaModel) }),
+    const result = await runSniperWalkForward({
+      hours,
+      modelBase,
+      onProgress: (progress, message) => {
+        state.backtest.progress = progress;
+        state.backtest.message = message;
+      },
     });
-    await new Promise((r) => setImmediate(r));
-
-    const finalTrain = await simulateWindows(train, current, c1.candles, c5.candles, "train");
-    const finalVal = await simulateWindows(validation, current, c1.candles, c5.candles, "validation");
-    const validationBots = specialistMetrics(finalVal);
-    const trainBots = specialistMetrics(finalTrain);
-    const leaveOneOut = await leaveOneBotOut(rawTrain, finalVal);
-    const arbiterBeatsSpecialists = SPECIALIST_IDS.every(
-      (id) =>
-        (validationBots.arbiter?.accuracy ?? 0) + 1e-12 >= (validationBots[id]?.accuracy ?? 1) &&
-        (validationBots.arbiter?.brier ?? 1) <= (validationBots[id]?.brier ?? 0) + 1e-12
-    );
-    const genReports = [
-      {
-        generation: current.generation,
-        train: metricsFromRows(finalTrain),
-        validation: metricsFromRows(finalVal),
-        model: snapshotLike(current),
-      },
-    ];
-    const lastLog = genReports[genReports.length - 1];
-    if (lastLog) {
-      const afterM = metricsFromRows(finalVal);
-      insertTuning({
-        mode: "backtest",
-        generation: current.generation,
-        ts: Date.now(),
-        reason: "Walk-forward final validation after last generation",
-        diff_json: JSON.stringify({ validationBefore: lastLog.validation, validationAfter: afterM }),
-        before_accuracy: lastLog.validation.accuracy,
-        after_accuracy: afterM.accuracy,
-        before_pnl: lastLog.validation.pnl,
-        after_pnl: afterM.pnl,
-        before_json: JSON.stringify(lastLog.model),
-        after_json: JSON.stringify(snapshotLike(current)),
-      });
-    }
-
-    let bank = current.thresholds.startingBankroll;
-    const persisted = [...finalTrain, ...finalVal].sort((a, b) => a.windowStart - b.windowStart);
+    clearMode("backtest");
     resetBotStats("backtest");
+    insertEquity("backtest", modelBase.thresholds.startingBankroll, 0);
+    let bank = modelBase.thresholds.startingBankroll;
+    const persisted = [...result.rows].sort((a, b) => a.windowStart - b.windowStart);
     for (const row of persisted) {
-      const pnl = row.call === "SKIP" ? 0 : paperPnl(row.call, row.outcome, row.stake, row.shares);
-      if (row.call !== "SKIP") bank += pnl;
+      const traded = row.call === "UP" || row.call === "DOWN";
+      const pnl = traded ? paperPnl(row.call, row.outcome, row.stake, row.shares) : 0;
+      if (traded) bank += pnl;
       upsertWindow({
         mode: "backtest",
         window_start: row.windowStart,
@@ -795,17 +759,17 @@ export async function runWalkForward({ hours = 72, generations = 1 } = {}) {
         status: "resolved",
         btc_open: row.open,
         btc_close: row.close,
-        btc_open_source: `${c1.source}-1m-open`,
-        btc_close_source: `${c1.source}-1m-close`,
+        btc_open_source: "polymarket-chainlink-priceToBeat",
+        btc_close_source: "coinbase-1m-close",
         spot_outcome: row.spotOutcome,
         poly_outcome: row.polyOutcome,
         outcome: row.outcome,
         actual_outcome: row.outcome,
-        is_correct: row.call === "SKIP" ? null : row.call === row.outcome ? 1 : 0,
+        is_correct: traded ? (row.call === row.outcome ? 1 : 0) : null,
         outcome_source: row.outcomeSource,
         resolution_source: row.resolutionSource,
         conviction_tier: row.convictionTier,
-        outcomes_agree: row.polyOutcome ? (row.polyOutcome === row.spotOutcome ? 1 : 0) : null,
+        outcomes_agree: row.polyOutcome && row.spotOutcome ? (row.polyOutcome === row.spotOutcome ? 1 : 0) : null,
         poly_up: row.entryUp,
         poly_down: row.entryDown,
         entry_up: row.entryUp,
@@ -820,59 +784,63 @@ export async function runWalkForward({ hours = 72, generations = 1 } = {}) {
         shares: row.shares,
         pnl,
         bankroll_after: bank,
-        generation: current.generation,
+        generation: modelBase.generation + 1,
         votes_json: JSON.stringify(row.votes),
         rationale: row.rationale,
-        locked_at: (row.windowStart + current.thresholds.entrySeconds) * 1000,
+        locked_at: (row.windowStart + (row.entrySeconds || PASS_AT_SECONDS)) * 1000,
         resolved_at: (row.windowStart + 300) * 1000,
         created_at: Date.now(),
       });
-      for (const vote of row.votes) {
-        const mapped = vote.id === "arbiter" ? (vote.call === "SKIP" ? "SKIP" : vote.call) : vote.vote;
+      for (const vote of row.votes || []) {
+        const mapped = vote.id === "arbiter" ? (vote.call === "UP" || vote.call === "DOWN" ? vote.call : "SKIP") : vote.vote;
         recordBotResult("backtest", vote.id, mapped, row.outcome, vote.probability);
       }
-      insertEquity("backtest", bank, bank - current.thresholds.startingBankroll);
-      if (persisted.indexOf(row) % 12 === 0) await new Promise((resolve) => setImmediate(resolve));
+      insertEquity("backtest", bank, bank - modelBase.thresholds.startingBankroll);
+      if (persisted.indexOf(row) % 20 === 0) await new Promise((resolve) => setImmediate(resolve));
     }
-
-    model = current;
+    model = {
+      generation: model.generation + 1,
+      weights: skillWeights({ strike: 1, trajectory: 0.4, smartmoney: 0.3, crossvenue: 0.3, volregime: 0.3 }),
+      thresholds: {
+        ...modelBase.thresholds,
+        policy: result.policy,
+        maxStakePct: result.policy.maxStakePct,
+        kellyFraction: result.policy.kellyFraction,
+      },
+      policy: result.policy,
+      meta: {
+        temperature: result.temperature,
+        calibration: "temperature",
+        policy: result.policy,
+        probSource: result.probSource,
+      },
+    };
     saveModel(model);
-    setMeta("backtestHours", hours);
+    setMeta("backtestHours", 168);
     setMeta("backtestCompletedAt", Date.now());
     setMeta("backtestRules", BACKTEST_RULES);
-    setMeta("backtestSource", c1.source);
-    setMeta(
-      "backtestSummary",
-      JSON.stringify({
-        hours,
-        windows: persisted.length,
-        train: metricsFromRows(finalTrain),
-        validation: metricsFromRows(finalVal),
-        generations: genReports,
-        candleSource: c1.source,
-        splitIndex: split,
-        officialOutcomes: persisted.filter((row) => row.resolutionSource === "polymarket_official").length,
-        pricedWindows: persisted.filter((row) => row.entryPrice != null).length,
-        spot90Windows: windows.filter((w) => w.spot90 != null).length,
-        split: "chronological 75/25; meta-model and Platt fit on train only",
-        lookahead: "features use Kraken spot at t=90s when available and only 1m candles closed by t=90s; Polymarket prices are as-of the 90s lock; logistic coefficients use the first 75% of train and temperature scaling uses the remaining train holdout; validation is never used for fitting",
-        calibration: current.meta?.calibration || null,
-        temperature: current.meta?.temperature ?? null,
-        blend: current.meta?.blend || null,
-        skills: current.meta?.skills || null,
-        trainBots,
-        validationBots,
-        leaveOneOut,
-        arbiterBeatsSpecialists,
-      })
-    );
+    setMeta("backtestSource", result.summary.candleSource);
+    setMeta("backtestSummary", JSON.stringify(result.summary));
+    insertTuning({
+      mode: "backtest",
+      generation: model.generation,
+      ts: Date.now(),
+      reason: "TWAP sniper gates tuned on validation only; untouched test scored once",
+      diff_json: JSON.stringify({ policy: result.policy, temperature: result.temperature }),
+      before_accuracy: result.summary.train.accuracy,
+      after_accuracy: result.summary.test.accuracy,
+      before_pnl: result.summary.train.pnl,
+      after_pnl: result.summary.test.pnl,
+      before_json: JSON.stringify(result.summary.train),
+      after_json: JSON.stringify(result.summary.test),
+    });
     state.backtest = {
       running: false,
       progress: 1,
       message: `Walk-forward complete · ${persisted.length} windows`,
       error: null,
     };
-    return { ok: true, summary: JSON.parse(getMeta("backtestSummary")) };
+    return { ok: true, summary: result.summary };
   } catch (err) {
     state.backtest = { running: false, progress: 0, message: "Backtest failed", error: err.message };
     throw err;
@@ -1086,10 +1054,10 @@ async function reconcilePolymarket(row) {
   const event = await safe("reconcile-poly", () => fetchPolymarketEvent(row.window_start));
   if (!event?.polyOutcome) return;
   const outcome = event.polyOutcome;
-  const call = row.ensemble_call || "SKIP";
+  const call = row.ensemble_call || "PASS";
   const oldPnl = row.pnl || 0;
   const pnl = paperPnl(call, outcome, row.stake || 0, row.shares || 0);
-  if (call !== "SKIP" && row.status === "resolved") {
+  if ((call === "UP" || call === "DOWN") && row.status === "resolved") {
     bankroll += pnl - oldPnl;
     setSetting("bankroll", bankroll.toFixed(4));
     insertEquity("live", bankroll, bankroll - model.thresholds.startingBankroll);
@@ -1099,7 +1067,7 @@ async function reconcilePolymarket(row) {
     poly_outcome: outcome,
     outcome,
     actual_outcome: outcome,
-    is_correct: call === "SKIP" ? null : call === outcome ? 1 : 0,
+    is_correct: call === "UP" || call === "DOWN" ? (call === outcome ? 1 : 0) : null,
     outcome_source: "polymarket_official",
     resolution_source: "polymarket_official",
     outcomes_agree: row.spot_outcome ? (row.spot_outcome === outcome ? 1 : 0) : null,
@@ -1120,7 +1088,7 @@ async function resolveDueWindows() {
         ...row,
         status: "skipped",
         ensemble_call: "SKIP",
-        skip_reason: row.skip_reason || "Window closed before the 90-second lock",
+        skip_reason: row.skip_reason || "Window closed before a sniper lock or pass",
         locked_at: Date.now(),
         stake: 0,
       });
@@ -1224,6 +1192,15 @@ function publicLive() {
     elapsed,
     secondsLeft: Math.max(0, state.live.windowStart + 300 - nowSec()),
     lockAtSeconds: LOCK_AT_SECONDS,
+    passAtSeconds: PASS_AT_SECONDS,
+    sniperStatus:
+      row?.status === "locked" || ((row?.ensemble_call === "UP" || row?.ensemble_call === "DOWN") && row?.status === "resolved")
+        ? "LOCKED"
+        : row?.status === "passed" || row?.ensemble_call === "PASS"
+          ? "PASSED — COIN FLIP PROTECTED"
+          : row?.status === "skipped" || row?.ensemble_call === "SKIP"
+            ? "SKIPPED"
+            : "WATCHING",
     prediction: row
       ? {
           status: row.status,
@@ -1262,20 +1239,20 @@ export function updateSettings(body) {
   }
   if (body.maxStakePct != null) {
     const n = Number(body.maxStakePct);
-    if (n > 0 && n <= 0.1) {
+    if (n > 0 && n <= 0.015) {
       setSetting("maxStakePct", n);
       model.thresholds.maxStakePct = n;
     }
   }
   if (body.kellyFraction != null) {
     const n = Number(body.kellyFraction);
-    if (n > 0 && n <= 1) {
+    if (n >= 0.15 && n <= 0.25) {
       setSetting("kellyFraction", n);
       model.thresholds.kellyFraction = n;
     }
   }
-  model.thresholds.entrySeconds = LOCK_AT_SECONDS;
-  setSetting("entrySeconds", LOCK_AT_SECONDS);
+  model.thresholds.entrySeconds = PASS_AT_SECONDS;
+  setSetting("entrySeconds", PASS_AT_SECONDS);
   saveModel(model);
   return getPublicState().settings;
 }
@@ -1292,7 +1269,7 @@ export function maybeStartBacktest() {
   const rules = getMeta("backtestRules");
   const done = getMeta("backtestCompletedAt");
   if (!done || rules !== BACKTEST_RULES) {
-    runWalkForward({ hours: 72, generations: 1 }).catch((err) => {
+    runWalkForward({ hours: 168 }).catch((err) => {
       state.backtest.error = err.message;
     });
     return;

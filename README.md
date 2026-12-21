@@ -1,15 +1,30 @@
 # Polymarket 5-Minute BTC Up/Down Paper Predictor
 
-Live paper-trading dashboard for Polymarket `btc-updown-5m-<window_start>` markets. Six strike-anchored bots feed ChiefArbiterBot. The arbiter locks UP or DOWN at 90 seconds elapsed, the locked call stays immutable, and SKIP is reserved for last-resort outages. Live rows are graded against Polymarket’s official resolution when it posts. Results are stored in SQLite.
+Live paper-trading dashboard for Polymarket `btc-updown-5m-<window_start>` markets. These markets resolve from the Chainlink BTC/USD 60-second TWAP: Up if the TWAP at the end of the window is greater than or equal to the TWAP at the start.
 
-## Team
+Six bots price that TWAP settlement. ChiefArbiterBot does not force a bet at 90 seconds. It watches from 90s through 225s and locks only when the sniper gates pass. Otherwise the window is marked `PASSED — COIN FLIP PROTECTED`. A locked or passed call stays immutable in SQLite. The desk stays in paper mode.
 
-- **StrikeOracleBot** — Student-t digital settlement probability from strike distance, Garman-Klass plus EWMA volatility, and z30/z60/z90 stability
-- **MicroTrajectoryBot** — intra-window path, multi-horizon drift, EMA alignment, and VWAP distance
-- **SmartMoneyBot** — Polymarket CLOB imbalance, odds drift, and fair-value divergence
-- **CrossVenueFlowBot** — strike-anchored volume flow, CLV, and live multi-exchange lead-lag
-- **VolatilityRegimeBot** — trend versus reversion regime, with trust factors for the arbiter
-- **ChiefArbiterBot** — walk-forward stacked logistic model with a holdout-selected residual around the strongest specialist, plus Brier-skill downweighting
+## Settlement strike
+
+- Preferred live and historical strike: Polymarket Gamma `eventMetadata.priceToBeat`, the official Chainlink 60s TWAP at the window start.
+- Fallback: multi-exchange 60-second composite TWAP from Coinbase, Kraken, Bitstamp, and Binance.US.
+- Terminal probability uses TWAP settlement variance, which is lower than spot variance over the same clock time.
+
+## Sniper gates
+
+A paper entry requires all of the following:
+
+- calibrated win probability at or above the validation-tuned minimum
+- positive expected value after a spread and slippage buffer
+- entry price inside the risk guardrail
+- specialist consensus, so one bot cannot turn a coin flip into a bet
+- drawdown circuit breaker not tripped
+
+Stake uses fractional Kelly, capped at 1.0%–1.5% of bankroll, halved after two consecutive losses.
+
+## Walk-forward
+
+The startup backtest pulls about 7 days of official Polymarket outcomes, CLOB prices at 90/120/150/180/210/225 seconds, and multi-exchange 1-minute candles. The split is chronological: 60% train, 20% validation, 20% untouched test. Gates are tuned on validation only.
 
 ## Run
 
@@ -19,14 +34,8 @@ npm run build
 PORT=3000 npm start
 ```
 
-The server binds to `0.0.0.0:$PORT`. The desk stays in paper mode and never places real orders.
-
-## Data
-
-- Polymarket Gamma and CLOB for the active 5-minute event, odds, and resolution
-- Coinbase, Kraken, Bitstamp, and Binance.US spot feeds
-- Walk-forward backtests use real historical candles, Kraken path prices at 30s/60s/90s, and Polymarket prices as of the 90-second lock
+The server binds to `0.0.0.0:$PORT`. `/healthz` stays independent of the background backtest.
 
 ## Resolution
 
-These markets settle on Chainlink BTC/USD. The desk records exchange prices and grades against Polymarket’s official outcome when the market is decided.
+Live rows are graded against Polymarket’s official Up/Down outcome. Exchange TWAP is used for the strike and the probability model, not to override the official result.

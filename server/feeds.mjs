@@ -108,6 +108,9 @@ export async function fetchPolymarketEvent(windowStart) {
     liquidity: num(market.liquidityNum ?? market.liquidity),
     volume: num(market.volumeNum ?? market.volume),
     polyOutcome,
+    priceToBeat: num(event.eventMetadata?.priceToBeat),
+    finalPrice: num(event.eventMetadata?.finalPrice),
+    twapLookbackSeconds: num(market.cryptoMarketConfig?.twapLookbackSeconds) ?? 60,
     raw: { eventId: event.id, marketId: market.id, conditionId: market.conditionId },
   };
 }
@@ -593,6 +596,96 @@ export async function fetchSpotAt(unixSeconds) {
   }
   if (!best) return null;
   return { price: best.price, ts: best.ts, source: "kraken-trade" };
+}
+
+async function bitstampCandlesRange(startSec, endSec) {
+  const out = [];
+  for (let cursor = startSec; cursor < endSec; cursor += 60 * 1000) {
+    const url = `https://www.bitstamp.net/api/v2/ohlc/btcusd/?step=60&limit=1000&start=${cursor}`;
+    const data = await fetchJson(url, { timeout: 12000 });
+    const rows = data?.data?.ohlc || [];
+    for (const row of rows) {
+      const t = Number(row.timestamp);
+      if (t >= startSec && t < endSec) {
+        out.push({ t, o: num(row.open), h: num(row.high), l: num(row.low), c: num(row.close), v: num(row.volume) || 0 });
+      }
+    }
+    if (!rows.length) break;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  const map = new Map();
+  for (const candle of out) if (candle.c > 0) map.set(candle.t, candle);
+  return [...map.values()].sort((a, b) => a.t - b.t);
+}
+
+async function binanceCandlesRange(startSec, endSec) {
+  const out = [];
+  for (let cursor = startSec; cursor < endSec; cursor += 60 * 1000) {
+    const url = `https://api.binance.us/api/v3/klines?symbol=BTCUSD&interval=1m&startTime=${cursor * 1000}&endTime=${endSec * 1000}&limit=1000`;
+    const rows = await fetchJson(url, { timeout: 12000 });
+    out.push(...normalizeBinanceCandles(rows));
+    if (!rows?.length) break;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  const map = new Map();
+  for (const candle of out) map.set(candle.t, candle);
+  return [...map.values()].sort((a, b) => a.t - b.t);
+}
+
+export async function fetchVenueCandles({ lookbackSec = 7 * 86400 } = {}) {
+  const end = Math.floor(Date.now() / 1000);
+  const start = end - lookbackSec;
+  const venues = {};
+  const errors = [];
+  const jobs = [
+    ["coinbase", () => coinbaseCandlesRange(60, start, end + 60)],
+    ["bitstamp", () => bitstampCandlesRange(start, end + 60)],
+    ["binanceus", () => binanceCandlesRange(start, end + 60)],
+    ["kraken", async () => (await krakenCandles(1)).filter((candle) => candle.t >= start)],
+  ];
+  for (const [name, job] of jobs) {
+    try {
+      const candles = await job();
+      if (candles?.length) venues[name] = candles;
+    } catch (err) {
+      errors.push(`${name}: ${err.message}`);
+    }
+  }
+  if (!venues.coinbase && !venues.bitstamp && !venues.binanceus && !venues.kraken) {
+    throw new Error(`All venue candles failed: ${errors.join(" | ")}`);
+  }
+  return { venues, errors, start, end };
+}
+
+export async function fetchKrakenMarks(windowStart, offsets = [60, 90, 120, 150, 180, 210, 225]) {
+  const maxOffset = Math.max(...offsets);
+  let since = Math.floor((windowStart - 75) * 1e9);
+  const best = Object.fromEntries(offsets.map((offset) => [offset, null]));
+  const trades = [];
+  for (let page = 0; page < 8; page++) {
+    const data = await fetchJson(`https://api.kraken.com/0/public/Trades?pair=XBTUSD&since=${since}`, { timeout: 12000 });
+    const rows = data.result?.XXBTZUSD || [];
+    for (const row of rows) {
+      const ts = Number(row[2]);
+      const price = num(row[0]);
+      if (price == null) continue;
+      if (ts >= windowStart - 60 && ts <= windowStart + maxOffset) trades.push({ ts, price });
+      for (const offset of offsets) {
+        const target = windowStart + offset;
+        if (ts <= target && (!best[offset] || ts >= best[offset].ts)) best[offset] = { ts, price };
+      }
+    }
+    const lastTs = rows.length ? Number(rows[rows.length - 1][2]) : 0;
+    if (lastTs >= windowStart + maxOffset) break;
+    if (!data.result?.last || String(data.result.last) === String(since)) break;
+    since = data.result.last;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  return {
+    marks: Object.fromEntries(offsets.map((offset) => [offset, best[offset]?.price ?? null])),
+    trades,
+    source: "kraken-trade",
+  };
 }
 
 export function candleAt(candles, ts) {
