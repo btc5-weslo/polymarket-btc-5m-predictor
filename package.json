@@ -4,6 +4,9 @@
   "version": "1.0.0",
   "type": "module",
   "description": "Paper-trading predictor and dashboard for Polymarket 5-minute BTC Up/Down markets.",
+  "engines": {
+    "node": ">=22.13.0 <25"
+  },
   "scripts": {
     "dev": "concurrently -k \"node server/index.mjs\" \"vite\"",
     "build": "vite build",
@@ -11,13 +14,13 @@
     "selftest": "node server/selftest.mjs"
   },
   "dependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
     "express": "^4.21.2",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "vite": "^6.0.7"
   },
   "devDependencies": {
-    "@vitejs/plugin-react": "^4.3.4",
-    "concurrently": "^9.1.2",
-    "vite": "^6.0.7"
+    "concurrently": "^9.1.2"
   }
 }

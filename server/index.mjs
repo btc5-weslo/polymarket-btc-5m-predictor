@@ -19,18 +19,12 @@ const distDir = path.resolve(__dirname, "../dist");
 const app = express();
 app.use(express.json({ limit: "1mb" }));
 
+app.get("/healthz", (_req, res) => {
+  res.status(200).json({ ok: true });
+});
+
 app.get("/api/health", (_req, res) => {
-  const state = getPublicState();
-  res.json({
-    ok: true,
-    paperMode: true,
-    lastTickAt: state.lastTickAt,
-    liveSlug: state.live?.slug || null,
-    btcPrice: state.live?.btcPrice || null,
-    polyUp: state.live?.poly?.up || null,
-    backtest: state.backtest,
-    feedErrors: state.feedErrors,
-  });
+  res.status(200).json({ ok: true, paperMode: true });
 });
 
 app.get("/api/state", (_req, res) => {
@@ -93,7 +87,7 @@ if (fs.existsSync(distDir)) {
   });
 }
 
-const PORT = Number(process.env.PORT || 8787);
+const PORT = Number(process.env.PORT || 3000);
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`BTC 5m paper predictor listening on http://0.0.0.0:${PORT}`);
   startLoop();

@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: polymarket-btc-5m-predictor
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "24.24.0"
