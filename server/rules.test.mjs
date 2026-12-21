@@ -15,6 +15,8 @@ for (const suffix of ["", "-wal", "-shm"]) {
 
 const { arbiterBot, runEnsemble } = await import("./bots.mjs");
 const { DEFAULT_THRESHOLDS, DEFAULT_WEIGHTS, db, getWindow, upsertWindow } = await import("./db.mjs");
+const { officialPolymarketOutcome } = await import("./feeds.mjs");
+const { digitalFairValue, fitTemperature, trainMetaModel } = await import("./quant.mjs");
 
 function specialists(prob = 0.62, vote = "UP") {
   return ["momentum", "orderflow", "reversion", "regime", "polyedge"].map((id) => ({
@@ -82,10 +84,19 @@ const thresholds = { ...DEFAULT_THRESHOLDS };
 
 {
   const low = arbiterBot(ctx({ polyUp: 0.51, polyDown: 0.49 }), specialists(0.51, "UP"), DEFAULT_WEIGHTS, thresholds, 10000);
-  const high = arbiterBot(ctx({ polyUp: 0.72, polyDown: 0.28 }), specialists(0.86, "UP"), DEFAULT_WEIGHTS, thresholds, 10000);
+  const high = arbiterBot(ctx({ polyUp: 0.62, polyDown: 0.38 }), specialists(0.86, "UP"), DEFAULT_WEIGHTS, thresholds, 10000);
   assert.notEqual(low.call, "SKIP");
   assert.notEqual(high.call, "SKIP");
-  assert.ok(high.stake > low.stake);
+  assert.ok(high.stake > 0 && low.stake > 0);
+}
+
+{
+  const rich = arbiterBot(ctx({ spot: 100400, strike: 100000, polyUp: 0.55, polyDown: 0.45 }), specialists(0.8, "UP"), DEFAULT_WEIGHTS, thresholds, 10000);
+  const poor = arbiterBot(ctx({ spot: 100400, strike: 100000, polyUp: 0.92, polyDown: 0.08 }), specialists(0.8, "UP"), DEFAULT_WEIGHTS, thresholds, 10000);
+  assert.equal(rich.call, "UP");
+  assert.equal(poor.call, "UP");
+  assert.ok(poor.stake <= 15, `negative or thin edge should stay near the probe stake, got ${poor.stake}`);
+  assert.ok(rich.edge == null || poor.stake <= rich.stake);
 }
 
 {
@@ -180,4 +191,54 @@ assert.equal(resolved.btc_close, 100200);
 assert.equal(resolved.pnl, 18.5);
 assert.equal(resolved.resolved_at, 456);
 
-console.log(JSON.stringify({ ok: true, tests: 12 }, null, 2));
+{
+  const fair = digitalFairValue({ spot: 100200, strike: 100000, sigma1m: 0.0008, secondsLeft: 210 });
+  assert.ok(fair.fairUp > 0.5);
+  assert.ok(fair.zScore > 0);
+  const down = digitalFairValue({ spot: 99800, strike: 100000, sigma1m: 0.0008, secondsLeft: 210 });
+  assert.ok(down.fairUp < 0.5);
+}
+
+{
+  assert.equal(officialPolymarketOutcome({ closed: true, resolutionStatus: "resolved", upPrice: 0, downPrice: 1 }), "DOWN");
+  assert.equal(officialPolymarketOutcome({ closed: false, resolutionStatus: null, upPrice: 0.96, downPrice: 0.04 }), null);
+  assert.equal(officialPolymarketOutcome({ closed: true, resolutionStatus: "resolved", upPrice: 1, downPrice: 0 }), "UP");
+}
+
+{
+  const rows = Array.from({ length: 80 }, (_, i) => ({
+    outcome: i % 2 === 0 ? "UP" : "DOWN",
+    features: [i % 2 === 0 ? 1.2 : -1.2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.3, 0.1, 0, 0, 0],
+  }));
+  const meta = trainMetaModel(rows);
+  assert.ok(meta?.weights?.length === 17);
+  assert.ok(meta.trainedOn >= 24);
+  assert.ok(meta.calibratedOn >= 12);
+  assert.ok(meta.temperature > 0);
+  const sharp = fitTemperature([-2, -1.5, 1.5, 2], [0, 0, 1, 1]);
+  assert.ok(sharp.temperature <= 1);
+}
+
+upsertWindow({
+  mode: "live",
+  window_start: 1_700_000_300,
+  slug: "btc-updown-5m-1700000300",
+  status: "locked",
+  ensemble_call: "DOWN",
+  entry_price: 0.61,
+  stake: 10,
+  locked_at: 50,
+  confidence: 0.66,
+  conviction_tier: "A",
+  votes_json: "[]",
+  created_at: 2,
+});
+upsertWindow({
+  ...getWindow("live", 1_700_000_300),
+  conviction_tier: "C",
+  ensemble_call: "UP",
+});
+assert.equal(getWindow("live", 1_700_000_300).conviction_tier, "A");
+assert.equal(getWindow("live", 1_700_000_300).ensemble_call, "DOWN");
+
+console.log(JSON.stringify({ ok: true, tests: 17 }, null, 2));

@@ -219,7 +219,7 @@ export default function App() {
                   </div>
                   {live?.prediction?.ensemble_call && live.prediction.ensemble_call !== "SKIP" ? (
                     <div className="muted num">
-                      {((live.prediction.entry_price || 0) * 100).toFixed(1)}¢ · stake {money(live.prediction.stake)} · confidence {pct(live.prediction.confidence)} · this call stays fixed
+                      {((live.prediction.entry_price || 0) * 100).toFixed(1)}¢ · stake {money(live.prediction.stake)} · {live.prediction.conviction_tier || "—"}-tier · confidence {pct(live.prediction.confidence)} · this call stays fixed
                     </div>
                   ) : (
                     <div className="muted">{live?.prediction?.skip_reason || "Last-resort skip"}</div>
@@ -246,18 +246,24 @@ export default function App() {
           </div>
         </article>
         <article className="kpi">
-          <div className="label">Live accuracy vs 75%</div>
-          <div className="value num">{(stats?.traded || 0) >= 5 ? pct(stats?.accuracy) : "—"}</div>
+          <div className="label">All-window accuracy</div>
+          <div className="value num">{stats?.traded ? pct(stats?.accuracy) : "—"}</div>
           <div className="sub num">
-            {(stats?.traded || 0) < 5 ? `${stats?.traded || 0} live bet${(stats?.traded || 0) === 1 ? "" : "s"} · ` : ""}
-            Walk-forward {pct(back?.accuracy)} · target 75%
+            {stats?.wins ?? 0}W / {stats?.losses ?? 0}L · walk-forward val {state?.backtestSummary?.validation?.wins ?? "—"}/{state?.backtestSummary?.validation?.traded ?? "—"} · {pct(state?.backtestSummary?.validation?.accuracy)}
           </div>
         </article>
         <article className="kpi">
-          <div className="label">Selectivity</div>
-          <div className="value num">{pct(stats?.selectivity)}</div>
+          <div className="label">High-conviction A-tier</div>
+          <div className="value num">{stats?.aTierTraded ? pct(stats?.aTierAccuracy) : "—"}</div>
           <div className="sub num">
-            {stats?.traded ?? 0} traded · {stats?.skipped ?? 0} skipped
+            {stats?.aTierWins ?? 0}/{stats?.aTierTraded ?? 0} live · val {state?.backtestSummary?.validation?.aTierWins ?? "—"}/{state?.backtestSummary?.validation?.aTierTraded ?? "—"} · {pct(state?.backtestSummary?.validation?.aTierAccuracy)} · target 75%+
+          </div>
+        </article>
+        <article className="kpi">
+          <div className="label">Brier / profit factor</div>
+          <div className="value num">{stats?.brier == null ? "—" : stats.brier.toFixed(3)}</div>
+          <div className="sub num">
+            PF {(stats?.traded || 0) >= 5 && stats?.profitFactor != null ? stats.profitFactor.toFixed(2) : "—"} · val Brier {state?.backtestSummary?.validation?.brier == null ? "—" : state.backtestSummary.validation.brier.toFixed(3)}
           </div>
         </article>
         <article className="kpi">
@@ -330,8 +336,9 @@ export default function App() {
               <tr>
                 <th>Window</th>
                 <th>Call</th>
+                <th>Tier</th>
                 <th>Entry</th>
-                <th>BTC open → close</th>
+                <th>Outcome</th>
                 <th>Result</th>
                 <th>PnL</th>
                 <th></th>
@@ -369,7 +376,7 @@ export default function App() {
             <button className="primary" disabled={!!busy} onClick={() => post("/api/tune")}>
               Run Auto-Tune Iteration
             </button>
-            <button className="ghost" disabled={!!busy || state?.backtest?.running} onClick={() => post("/api/backtest", { hours: 24, generations: 5 })}>
+            <button className="ghost" disabled={!!busy || state?.backtest?.running} onClick={() => post("/api/backtest", { hours: 72, generations: 1 })}>
               Re-run Walk-Forward
             </button>
           </div>
@@ -435,15 +442,23 @@ function FragmentRow({ row, open, onToggle }) {
           <a href={row.polymarket_url} target="_blank" rel="noreferrer">{row.slug}</a>
         </td>
         <td><VoteBadge vote={row.ensemble_call || "—"} /></td>
+        <td>{row.conviction_tier ? <span className="chip">{row.conviction_tier}</span> : "—"}</td>
         <td className="num">{row.ensemble_call === "SKIP" || row.entry_price == null ? "—" : `${(row.entry_price * 100).toFixed(1)}¢`}</td>
-        <td className="num">{px(row.btc_open)} → {px(row.btc_close)}</td>
-        <td><span className={`chip ${row.result === "WIN" ? "up" : row.result === "LOSS" ? "down" : "skip"}`}>{row.result}</span></td>
+        <td className="num">{row.actual_outcome || "—"}</td>
+        <td>
+          <span className={`chip ${row.result === "WIN" ? "up" : row.result === "LOSS" ? "down" : "skip"}`}>
+            {row.result === "WIN" ? "CORRECT (WIN)" : row.result === "LOSS" ? "WRONG (LOSS)" : row.result}
+          </span>
+          {row.resolution_source === "polymarket_official" ? <div className="muted">Official Polymarket Verified</div> : null}
+          {row.resolution_source === "chainlink_spot_fallback" ? <div className="muted">Chainlink/spot fallback</div> : null}
+          {row.status !== "resolved" ? <div className="muted">Resolution pending</div> : null}
+        </td>
         <td className="num">{row.pnl == null ? "—" : money(row.pnl)}</td>
         <td><button className="expand" onClick={onToggle}>{open ? "Hide" : "Votes"}</button></td>
       </tr>
       {open && (
         <tr>
-          <td colSpan={7}>
+          <td colSpan={9}>
             <div className="vote-detail">
               {(row.votes || []).map((vote) => (
                 <article key={vote.id}>
@@ -453,7 +468,7 @@ function FragmentRow({ row, open, onToggle }) {
               ))}
             </div>
             <div className="muted">
-              Outcome source: {row.outcome_source || "pending"} · spot {row.spot_outcome || "—"} · Polymarket {row.poly_outcome || "—"}
+              actual_outcome {row.actual_outcome || "—"} · is_correct {row.is_correct == null ? "null" : String(row.is_correct)} · resolution_source {row.resolution_source || "pending"} · spot {row.spot_outcome || "—"}
               {row.skip_reason ? ` · ${row.skip_reason}` : ""}
             </div>
           </td>

@@ -114,3 +114,59 @@ export function brier(probUp, outcomeUp) {
   const y = outcomeUp ? 1 : 0;
   return (p - y) ** 2;
 }
+
+export function logReturns(closes) {
+  const out = [];
+  for (let i = 1; i < closes.length; i++) {
+    if (closes[i] > 0 && closes[i - 1] > 0) out.push(Math.log(closes[i] / closes[i - 1]));
+  }
+  return out;
+}
+
+export function ewmaSigma(returns, lambda = 0.94) {
+  if (!returns.length) return 0.0008;
+  let variance = returns[0] ** 2;
+  for (let i = 1; i < returns.length; i++) {
+    variance = lambda * variance + (1 - lambda) * returns[i] ** 2;
+  }
+  return Math.sqrt(Math.max(variance, 1e-12));
+}
+
+export function autocorrelation(returns, lag = 1) {
+  if (returns.length < lag + 4) return 0;
+  const a = returns.slice(0, -lag);
+  const b = returns.slice(lag);
+  const ma = mean(a);
+  const mb = mean(b);
+  let num = 0;
+  let da = 0;
+  let db = 0;
+  for (let i = 0; i < a.length; i++) {
+    const xa = a[i] - ma;
+    const xb = b[i] - mb;
+    num += xa * xb;
+    da += xa * xa;
+    db += xb * xb;
+  }
+  const den = Math.sqrt(da * db);
+  return den ? num / den : 0;
+}
+
+export function normCdf(x) {
+  const sign = x < 0 ? -1 : 1;
+  const z = Math.abs(x) / Math.SQRT2;
+  const t = 1 / (1 + 0.3275911 * z);
+  const erf =
+    1 -
+    ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) *
+      t *
+      Math.exp(-z * z);
+  return 0.5 * (1 + sign * erf);
+}
+
+export function median(values) {
+  const xs = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+  if (!xs.length) return null;
+  const mid = Math.floor(xs.length / 2);
+  return xs.length % 2 ? xs[mid] : (xs[mid - 1] + xs[mid]) / 2;
+}

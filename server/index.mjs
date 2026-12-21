@@ -12,7 +12,7 @@ import {
   tick,
   updateSettings,
 } from "./engine.mjs";
-import { listWindows, gradeLabel } from "./db.mjs";
+import { listWindows, gradeLabel, decorateResolution } from "./db.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.resolve(__dirname, "../dist");
@@ -36,9 +36,11 @@ app.get("/api/ledger", (req, res) => {
   const result = String(req.query.result || "ALL").toUpperCase();
   const rows = listWindows(mode, { limit: 200, result }).map((row) => {
     const { votes_json, ...rest } = row;
+    const decorated = decorateResolution(row);
     return {
       ...rest,
-      result: gradeLabel(row),
+      ...decorated,
+      result: gradeLabel(decorated),
       votes: votes_json ? JSON.parse(votes_json) : [],
     };
   });
@@ -56,7 +58,7 @@ app.post("/api/tune", async (_req, res) => {
 
 app.post("/api/backtest", async (req, res) => {
   try {
-    const hours = Number(req.body?.hours || 24);
+    const hours = Number(req.body?.hours || 72);
     const generations = Number(req.body?.generations || 5);
     runWalkForward({ hours, generations }).catch(() => {});
     res.json({ ok: true, started: true, state: getPublicState() });

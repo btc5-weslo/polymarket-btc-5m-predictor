@@ -12,23 +12,39 @@ export function eventUrl(windowStart) {
   return `https://polymarket.com/event/${slugFor(windowStart)}`;
 }
 
-async function fetchJson(url, { timeout = 10000 } = {}) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeout);
-  try {
-    const res = await fetch(url, {
-      headers: { "User-Agent": UA, Accept: "application/json" },
-      signal: ctrl.signal,
-    });
-    if (!res.ok) {
-      const err = new Error(`HTTP ${res.status} for ${url}`);
-      err.status = res.status;
-      throw err;
+async function fetchJson(url, { timeout = 10000, retries = 2 } = {}) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeout);
+    try {
+      const res = await fetch(url, {
+        headers: { "User-Agent": UA, Accept: "application/json" },
+        signal: ctrl.signal,
+      });
+      if (!res.ok) {
+        const err = new Error(`HTTP ${res.status} for ${url}`);
+        err.status = res.status;
+        throw err;
+      }
+      return await res.json();
+    } catch (err) {
+      lastErr = err;
+      if (attempt === retries || (err.status && err.status < 500 && err.status !== 429)) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+    } finally {
+      clearTimeout(timer);
     }
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
   }
+  throw lastErr;
+}
+
+export function officialPolymarketOutcome({ closed, resolutionStatus, upPrice, downPrice } = {}) {
+  const resolved = Boolean(closed) || String(resolutionStatus || "").toLowerCase() === "resolved";
+  if (!resolved || upPrice == null || downPrice == null) return null;
+  if (upPrice >= 0.99 && downPrice <= 0.01) return "UP";
+  if (downPrice >= 0.99 && upPrice <= 0.01) return "DOWN";
+  return null;
 }
 
 function parseJsonArray(value) {
@@ -64,16 +80,14 @@ export async function fetchPolymarketEvent(windowStart) {
   const downIdx = Math.max(0, outcomes.findIndex((o) => String(o).toLowerCase() === "down"));
   const upPrice = prices[upIdx] ?? null;
   const downPrice = prices[downIdx] ?? null;
-  let polyOutcome = null;
-  const closed = Boolean(event.closed || market.closed || market.resolutionStatus === "resolved");
-  const windowEnded = Date.now() / 1000 >= windowStart + 300;
-  const decisive = upPrice != null && downPrice != null && (upPrice >= 0.95 || downPrice >= 0.95);
-  if (closed || decisive || (windowEnded && upPrice != null && downPrice != null && (upPrice >= 0.9 || downPrice >= 0.9))) {
-    if (upPrice != null && downPrice != null) {
-      if (upPrice > downPrice && upPrice >= 0.9) polyOutcome = "UP";
-      else if (downPrice > upPrice && downPrice >= 0.9) polyOutcome = "DOWN";
-    }
-  }
+  const closed = Boolean(event.closed || market.closed);
+  const resolutionStatus = market.resolutionStatus || market.umaResolutionStatus || null;
+  const polyOutcome = officialPolymarketOutcome({
+    closed: closed || resolutionStatus === "resolved",
+    resolutionStatus,
+    upPrice,
+    downPrice,
+  });
   return {
     slug,
     title: event.title || market.question,
@@ -82,7 +96,7 @@ export async function fetchPolymarketEvent(windowStart) {
     endDate: event.endDate || market.endDate,
     closed,
     active: Boolean(event.active),
-    resolutionStatus: market.resolutionStatus || null,
+    resolutionStatus,
     upTokenId: tokens[upIdx] || null,
     downTokenId: tokens[downIdx] || null,
     upPrice,
@@ -231,7 +245,7 @@ async function binanceTicker() {
 
 export async function fetchTicker() {
   const errors = [];
-  for (const fn of [coinbaseTicker, krakenTicker, binanceTicker]) {
+  for (const fn of [coinbaseTicker, krakenTicker, bitstampTicker, binanceTicker]) {
     try {
       const tick = await fn();
       if (tick.price) return tick;
@@ -252,6 +266,7 @@ async function coinbaseCandlesRange(granularity, startSec, endSec) {
     const url = `https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=${granularity}&start=${startIso}&end=${endIso}`;
     const rows = await fetchJson(url);
     out.push(...normalizeCoinbaseCandles(rows));
+    await new Promise((resolve) => setImmediate(resolve));
   }
   const map = new Map();
   for (const c of out) map.set(c.t, c);
@@ -417,10 +432,119 @@ export function tradeFlow(trades) {
   };
 }
 
+async function bitstampTicker() {
+  const data = await fetchJson("https://www.bitstamp.net/api/v2/ticker/btcusd/");
+  return {
+    source: "bitstamp",
+    price: num(data.last),
+    bid: num(data.bid),
+    ask: num(data.ask),
+    time: data.timestamp ? new Date(Number(data.timestamp) * 1000).toISOString() : new Date().toISOString(),
+  };
+}
+
+async function bitstampBook() {
+  const data = await fetchJson("https://www.bitstamp.net/api/v2/order_book/btcusd/");
+  return {
+    source: "bitstamp",
+    bids: sortBookSide(data.bids, "bid"),
+    asks: sortBookSide(data.asks, "ask"),
+  };
+}
+
+async function bitstampTrades() {
+  const rows = await fetchJson("https://www.bitstamp.net/api/v2/transactions/btcusd/?time=minute");
+  return {
+    source: "bitstamp",
+    trades: (rows || []).slice(0, 200).map((t) => ({
+      price: num(t.price),
+      size: num(t.amount),
+      side: String(t.type) === "0" ? "buy" : "sell",
+      time: new Date(Number(t.date) * 1000).toISOString(),
+    })),
+  };
+}
+
+async function venueSnapshot(name, tickerFn, bookFn, tradesFn) {
+  const [ticker, book, trades] = await Promise.allSettled([tickerFn(), bookFn(), tradesFn()]);
+  const tick = ticker.status === "fulfilled" ? ticker.value : null;
+  const bk = book.status === "fulfilled" ? book.value : null;
+  const tr = trades.status === "fulfilled" ? trades.value : null;
+  if (!tick?.price && !bk?.bids?.length) return null;
+  return {
+    source: name,
+    price: tick?.price ?? null,
+    bid: tick?.bid ?? bk?.bids?.[0]?.price ?? null,
+    ask: tick?.ask ?? bk?.asks?.[0]?.price ?? null,
+    book: bk,
+    trades: tr?.trades || [],
+    imbalance: bookImbalance(bk, 10),
+    flow: tradeFlow(tr?.trades || []),
+  };
+}
+
+export async function fetchVenueTape() {
+  const settled = await Promise.all([
+    venueSnapshot("coinbase", coinbaseTicker, coinbaseBook, coinbaseTrades),
+    venueSnapshot("kraken", krakenTicker, krakenBook, krakenTrades),
+    venueSnapshot("bitstamp", bitstampTicker, bitstampBook, bitstampTrades),
+    venueSnapshot("binanceus", binanceTicker, binanceBook, binanceTrades),
+  ]);
+  const venues = settled.filter(Boolean);
+  if (!venues.length) throw new Error("All spot venues failed");
+  const prices = venues.map((v) => v.price).filter((p) => p > 0).sort((a, b) => a - b);
+  const mid = Math.floor(prices.length / 2);
+  const medianSpot = prices.length ? (prices.length % 2 ? prices[mid] : (prices[mid - 1] + prices[mid]) / 2) : null;
+  const fast = venues.filter((v) => v.source === "coinbase" || v.source === "binanceus").map((v) => v.price).filter((p) => p > 0);
+  const fastAvg = fast.length ? fast.reduce((a, b) => a + b, 0) / fast.length : medianSpot;
+  const leadLag = medianSpot && fastAvg ? (fastAvg - medianSpot) / medianSpot : 0;
+  const primary = venues.find((v) => v.source === "coinbase") || venues[0];
+  return {
+    venues,
+    medianSpot,
+    leadLag,
+    ticker: {
+      source: venues.map((v) => v.source).join("+"),
+      price: medianSpot ?? primary.price,
+      bid: primary.bid,
+      ask: primary.ask,
+      time: new Date().toISOString(),
+    },
+    book: primary.book,
+    trades: primary.trades,
+    tradeSource: primary.source,
+  };
+}
+
+export async function fetchSpotAt(unixSeconds) {
+  let since = Math.floor((unixSeconds - 12) * 1e9);
+  let best = null;
+  for (let page = 0; page < 3; page++) {
+    const data = await fetchJson(`https://api.kraken.com/0/public/Trades?pair=XBTUSD&since=${since}`, { timeout: 12000 });
+    const rows = data.result?.XXBTZUSD || [];
+    for (const row of rows) {
+      const ts = Number(row[2]);
+      const price = num(row[0]);
+      if (price != null && ts <= unixSeconds && (!best || ts >= best.ts)) best = { ts, price };
+    }
+    const lastTs = rows.length ? Number(rows[rows.length - 1][2]) : 0;
+    if (best && lastTs >= unixSeconds) break;
+    if (!data.result?.last || data.result.last === since) break;
+    since = data.result.last;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  if (!best) return null;
+  return { price: best.price, ts: best.ts, source: "kraken-trade" };
+}
+
 export function candleAt(candles, ts) {
   return candles.find((c) => c.t === ts) || null;
 }
 
 export function candlesUntil(candles, tsExclusive) {
   return candles.filter((c) => c.t < tsExclusive);
+}
+
+export function closedCandles(candles, asOf, barSec = 60) {
+  return (candles || []).filter((c) => c.t + barSec <= asOf);
 }

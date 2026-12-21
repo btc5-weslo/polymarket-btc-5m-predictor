@@ -104,7 +104,44 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+`);
 
+function ensureColumn(table, name, type) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all();
+  if (!cols.some((col) => col.name === name)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+  }
+}
+
+ensureColumn("windows", "actual_outcome", "TEXT");
+ensureColumn("windows", "is_correct", "INTEGER");
+ensureColumn("windows", "resolution_source", "TEXT");
+ensureColumn("windows", "conviction_tier", "TEXT");
+ensureColumn("model_state", "meta_json", "TEXT");
+
+db.exec(`
+UPDATE windows
+SET actual_outcome = outcome
+WHERE actual_outcome IS NULL AND outcome IS NOT NULL;
+
+UPDATE windows
+SET is_correct = CASE
+  WHEN ensemble_call IN ('UP', 'DOWN') AND COALESCE(actual_outcome, outcome) IS NOT NULL
+    THEN CASE WHEN ensemble_call = COALESCE(actual_outcome, outcome) THEN 1 ELSE 0 END
+  ELSE NULL
+END
+WHERE status = 'resolved' AND is_correct IS NULL AND ensemble_call IN ('UP', 'DOWN');
+
+UPDATE windows
+SET resolution_source = CASE
+  WHEN outcome_source IN ('polymarket', 'polymarket_official') THEN 'polymarket_official'
+  WHEN outcome_source IN ('spot-proxy', 'chainlink_spot_fallback') THEN 'chainlink_spot_fallback'
+  ELSE resolution_source
+END
+WHERE status = 'resolved' AND (resolution_source IS NULL OR resolution_source = 'pending');
+`);
+
+db.exec(`
 DROP TRIGGER IF EXISTS windows_freeze_prediction;
 CREATE TRIGGER windows_freeze_prediction
 BEFORE UPDATE ON windows
@@ -123,6 +160,7 @@ WHEN OLD.status IN ('locked', 'skipped', 'resolved')
    OR IFNULL(NEW.rationale, '') != IFNULL(OLD.rationale, '')
    OR IFNULL(NEW.entry_up, -1) != IFNULL(OLD.entry_up, -1)
    OR IFNULL(NEW.entry_down, -1) != IFNULL(OLD.entry_down, -1)
+   OR IFNULL(NEW.conviction_tier, '') != IFNULL(OLD.conviction_tier, '')
    OR (OLD.status = 'resolved' AND NEW.status != 'resolved')
    OR (OLD.status IN ('locked', 'skipped') AND NEW.status NOT IN ('locked', 'skipped', 'resolved'))
  )
@@ -150,6 +188,8 @@ const DEFAULT_THRESHOLDS = {
   minStakePct: 0.004,
   maxStakePct: 0.02,
   minStake: 1,
+  minProbeUsd: 10,
+  minProbePct: 0.001,
   entrySeconds: 90,
   startingBankroll: 10000,
 };
@@ -187,19 +227,33 @@ export function loadModel() {
       generation: 1,
       weights: { ...DEFAULT_WEIGHTS },
       thresholds: { ...DEFAULT_THRESHOLDS },
+      meta: null,
     };
+  }
+  let meta = null;
+  try {
+    meta = row.meta_json ? JSON.parse(row.meta_json) : null;
+  } catch {
+    meta = null;
   }
   return {
     generation: row.generation,
     weights: { ...DEFAULT_WEIGHTS, ...JSON.parse(row.weights_json) },
     thresholds: { ...DEFAULT_THRESHOLDS, ...JSON.parse(row.thresholds_json) },
+    meta,
   };
 }
 
 export function saveModel(model) {
   db.prepare(
-    "UPDATE model_state SET generation = ?, weights_json = ?, thresholds_json = ?, updated_at = ? WHERE id = 1"
-  ).run(model.generation, JSON.stringify(model.weights), JSON.stringify(model.thresholds), Date.now());
+    "UPDATE model_state SET generation = ?, weights_json = ?, thresholds_json = ?, meta_json = ?, updated_at = ? WHERE id = 1"
+  ).run(
+    model.generation,
+    JSON.stringify(model.weights),
+    JSON.stringify(model.thresholds),
+    model.meta ? JSON.stringify(model.meta) : null,
+    Date.now()
+  );
 }
 
 export function upsertWindow(row) {
@@ -215,7 +269,8 @@ export function upsertWindow(row) {
         poly_up, poly_down, entry_up, entry_down,
         ensemble_call, skip_reason, confidence, edge, model_prob,
         stake, entry_price, shares, pnl, bankroll_after, generation,
-        votes_json, rationale, locked_at, resolved_at, created_at
+        votes_json, rationale, locked_at, resolved_at, created_at,
+        actual_outcome, is_correct, resolution_source, conviction_tier
       ) VALUES (
         @mode, @window_start, @slug, @title, @polymarket_url, @status,
         @btc_open, @btc_close, @btc_open_source, @btc_close_source,
@@ -223,7 +278,8 @@ export function upsertWindow(row) {
         @poly_up, @poly_down, @entry_up, @entry_down,
         @ensemble_call, @skip_reason, @confidence, @edge, @model_prob,
         @stake, @entry_price, @shares, @pnl, @bankroll_after, @generation,
-        @votes_json, @rationale, @locked_at, @resolved_at, @created_at
+        @votes_json, @rationale, @locked_at, @resolved_at, @created_at,
+        @actual_outcome, @is_correct, @resolution_source, @conviction_tier
       )
     `).run(normalizeWindow(row));
     const inserted = db.prepare("SELECT * FROM windows WHERE mode = ? AND window_start = ?").get(row.mode, row.window_start);
@@ -242,7 +298,8 @@ export function upsertWindow(row) {
       outcomes_agree=@outcomes_agree, poly_up=@poly_up, poly_down=@poly_down, entry_up=@entry_up, entry_down=@entry_down,
       ensemble_call=@ensemble_call, skip_reason=@skip_reason, confidence=@confidence, edge=@edge, model_prob=@model_prob,
       stake=@stake, entry_price=@entry_price, shares=@shares, pnl=@pnl, bankroll_after=@bankroll_after,
-      generation=@generation, votes_json=@votes_json, rationale=@rationale, locked_at=@locked_at, resolved_at=@resolved_at
+      generation=@generation, votes_json=@votes_json, rationale=@rationale, locked_at=@locked_at, resolved_at=@resolved_at,
+      actual_outcome=@actual_outcome, is_correct=@is_correct, resolution_source=@resolution_source, conviction_tier=@conviction_tier
     WHERE id=@id
   `).run(updateParams(next, current.id));
   return db.prepare("SELECT * FROM windows WHERE id = ?").get(current.id);
@@ -263,6 +320,7 @@ const FROZEN_PREDICTION_FIELDS = [
   "entry_up",
   "entry_down",
   "generation",
+  "conviction_tier",
 ];
 
 function freezePrediction(current, incoming) {
@@ -288,6 +346,9 @@ function freezePrediction(current, incoming) {
     "pnl",
     "bankroll_after",
     "resolved_at",
+    "actual_outcome",
+    "is_correct",
+    "resolution_source",
   ];
   for (const key of allowed) {
     if (incoming[key] !== undefined && incoming[key] !== null) next[key] = incoming[key];
@@ -336,6 +397,10 @@ function updateParams(row, id) {
     rationale: n.rationale,
     locked_at: n.locked_at,
     resolved_at: n.resolved_at,
+    actual_outcome: n.actual_outcome,
+    is_correct: n.is_correct,
+    resolution_source: n.resolution_source,
+    conviction_tier: n.conviction_tier,
   };
 }
 
@@ -376,6 +441,33 @@ function normalizeWindow(row) {
     locked_at: row.locked_at ?? null,
     resolved_at: row.resolved_at ?? null,
     created_at: row.created_at ?? Date.now(),
+    actual_outcome: row.actual_outcome ?? row.outcome ?? null,
+    is_correct: row.is_correct ?? null,
+    resolution_source: row.resolution_source ?? null,
+    conviction_tier: row.conviction_tier ?? null,
+  };
+}
+
+export function decorateResolution(row) {
+  if (!row) return null;
+  const actual = row.actual_outcome || (row.status === "resolved" ? row.outcome : null) || null;
+  let isCorrect = null;
+  if (row.status === "resolved" && row.ensemble_call && row.ensemble_call !== "SKIP" && actual) {
+    isCorrect = row.ensemble_call === actual;
+  }
+  let source = row.resolution_source;
+  if (!source) {
+    if (row.status !== "resolved") source = "pending";
+    else if (row.outcome_source === "polymarket" || row.outcome_source === "polymarket_official") source = "polymarket_official";
+    else if (row.outcome_source === "spot-proxy" || row.outcome_source === "chainlink_spot_fallback") source = "chainlink_spot_fallback";
+    else source = "pending";
+  }
+  return {
+    ...row,
+    actual_outcome: actual,
+    is_correct: isCorrect,
+    resolution_source: source,
+    conviction_tier: row.conviction_tier || null,
   };
 }
 
@@ -398,8 +490,9 @@ export function gradeLabel(row) {
   if (!row) return "PENDING";
   if (row.ensemble_call === "SKIP" || row.status === "skipped") return "SKIP";
   if (row.status !== "resolved") return row.status === "locked" ? "LOCKED" : "PENDING";
-  if (!row.outcome || !row.ensemble_call) return "PENDING";
-  return row.ensemble_call === row.outcome ? "WIN" : "LOSS";
+  const actual = row.actual_outcome || row.outcome;
+  if (!actual || !row.ensemble_call) return "PENDING";
+  return row.ensemble_call === actual ? "WIN" : "LOSS";
 }
 
 export function allResolved(mode) {
