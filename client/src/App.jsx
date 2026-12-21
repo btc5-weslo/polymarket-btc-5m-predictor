@@ -1,0 +1,446 @@
+import { useEffect, useMemo, useState } from "react";
+
+const money = (n, d = 2) =>
+  n == null || Number.isNaN(n)
+    ? "—"
+    : n.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: d, minimumFractionDigits: d });
+
+const pct = (n, d = 1) => (n == null || Number.isNaN(n) ? "—" : `${(n * 100).toFixed(d)}%`);
+const px = (n) => (n == null ? "—" : n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+
+function fmtCountdown(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+}
+
+function windowLabel(ts) {
+  if (!ts) return "—";
+  return new Date(ts * 1000).toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+function LineChart({ series, color = "#1652F0", strike, height = 180 }) {
+  const width = 640;
+  if (!series?.length) {
+    return <div className="muted">Waiting for live series…</div>;
+  }
+  const ys = series.map((p) => p.y);
+  if (strike != null) ys.push(strike);
+  const min = Math.min(...ys);
+  const max = Math.max(...ys);
+  const pad = (max - min) * 0.12 || 1;
+  const lo = min - pad;
+  const hi = max + pad;
+  const x = (i) => (i / Math.max(series.length - 1, 1)) * (width - 16) + 8;
+  const y = (v) => height - 12 - ((v - lo) / (hi - lo)) * (height - 24);
+  const d = series.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p.y).toFixed(1)}`).join(" ");
+  const strikeY = strike != null ? y(strike) : null;
+  return (
+    <svg viewBox={`0 0 ${width} ${height}`} width="100%" height={height} role="img">
+      {strikeY != null && (
+        <line x1="8" x2={width - 8} y1={strikeY} y2={strikeY} stroke="#6e6e73" strokeDasharray="4 4" />
+      )}
+      <path d={d} fill="none" stroke={color} strokeWidth="2.4" strokeLinejoin="round" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function VoteBadge({ vote }) {
+  const v = vote || "ABSTAIN";
+  const cls = v === "UP" ? "up" : v === "DOWN" ? "down" : "skip";
+  return <span className={`chip ${cls}`}>{v === "ABSTAIN" ? "ABSTAIN" : v}</span>;
+}
+
+export default function App() {
+  const [state, setState] = useState(null);
+  const [theme, setTheme] = useState(() => localStorage.getItem("theme") || "light");
+  const [ledgerMode, setLedgerMode] = useState("live");
+  const [filter, setFilter] = useState("ALL");
+  const [openRow, setOpenRow] = useState(null);
+  const [busy, setBusy] = useState("");
+  const [settings, setSettings] = useState(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    let alive = true;
+    async function load() {
+      try {
+        const res = await fetch("/api/state");
+        if (!res.ok) throw new Error(`State ${res.status}`);
+        const json = await res.json();
+        if (!alive) return;
+        setState(json);
+        setSettings((prev) => prev || json.settings);
+        setError("");
+      } catch (err) {
+        if (alive) setError(err.message);
+      }
+    }
+    load();
+    const id = setInterval(load, 1000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, []);
+
+  const live = state?.live;
+  const stats = state?.liveStats;
+  const back = state?.backStats;
+  const gate = state?.graduation;
+  const up = live?.poly?.up ?? 0.5;
+
+  const equitySeries = useMemo(() => {
+    const start = state?.settings?.startingBankroll || 10000;
+    const rows = state?.equityLive || [];
+    const points = [{ y: start }, ...rows.map((r) => ({ y: r.bankroll }))];
+    if (points.length === 1) points.push({ y: state?.bankroll || start });
+    return points;
+  }, [state]);
+
+  const btcSeries = useMemo(() => {
+    const candles = live?.candles1m || [];
+    const start = live?.windowStart;
+    const inWindow = candles.filter((c) => !start || c.t >= start - 15 * 60);
+    return inWindow.map((c) => ({ y: c.c }));
+  }, [live]);
+
+  const ledger = (ledgerMode === "backtest" ? state?.backLedger : state?.liveLedger) || [];
+  const filtered = ledger.filter((row) => filter === "ALL" || row.result === filter);
+
+  async function post(url, body) {
+    setBusy(url);
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : "{}",
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Request failed");
+      if (json.state) setState(json.state);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  const bots = live?.ensemble?.votes || [];
+  const botStats = Object.fromEntries((state?.liveBots || []).map((b) => [b.bot_id, b]));
+  const backBotStats = Object.fromEntries((state?.backBots || []).map((b) => [b.bot_id, b]));
+
+  return (
+    <div className="app">
+      <div className="topbar">
+        <div className="brand">
+          <div className="mark">PM</div>
+          <div>
+            <h1>BTC 5-Minute Predictor</h1>
+            <p>Polymarket × Apple paper desk</p>
+          </div>
+        </div>
+        <div className="top-actions">
+          <span className="chip paper">PAPER MODE</span>
+          <button className="ghost" onClick={() => setTheme(theme === "light" ? "dark" : "light")}>
+            {theme === "light" ? "Dark" : "Light"}
+          </button>
+        </div>
+      </div>
+
+      <section className="hero">
+        <div className="hero-grid">
+          <div>
+            <div className="kicker">Live 5-minute window</div>
+            <h2>{live?.title || "Loading Polymarket BTC Up/Down…"}</h2>
+            <div className="meta-row">
+              <a href={live?.url} target="_blank" rel="noreferrer">
+                {live?.slug || "polymarket.com"}
+              </a>
+              <span className="chip">{live?.ticker?.source || "spot"} feed</span>
+              <span className="chip">Gen {state?.model?.generation ?? "—"}</span>
+            </div>
+            <div className="price-xl num">{px(live?.btcPrice)}</div>
+            <div className={`delta num ${ (live?.delta || 0) >= 0 ? "up" : "down"}`}>
+              {live?.delta == null ? "Strike pending" : `${live.delta >= 0 ? "+" : ""}${px(live.delta)} vs open ${px(live.btcOpen)}`}
+            </div>
+            <div className="odds-row" style={{ marginTop: 12 }}>
+              <span className="chip up">Up {pct(live?.poly?.up)}</span>
+              <span className="chip down">Down {pct(live?.poly?.down)}</span>
+              <span className="chip">Spread {live?.poly?.spread == null ? "—" : live.poly.spread.toFixed(3)}</span>
+            </div>
+            <div className="prob" aria-label="Live Up probability">
+              <span style={{ width: `${Math.max(0, Math.min(100, up * 100))}%` }} />
+            </div>
+          </div>
+          <div>
+            <div className="kicker">Time remaining</div>
+            <div className="countdown num">{fmtCountdown(live?.secondsLeft)}</div>
+            <div className="muted">Window closes on the 5-minute boundary</div>
+            <div className="gate">
+              <div className="chip-row">
+                <span className="chip paper">{gate?.label || "Paper Mode locked"}</span>
+                <span className="muted num">
+                  {gate?.resolvedBets ?? 0}/{gate?.requiredBets ?? 30} bets · {(gate?.resolvedBets || 0) >= 5 ? pct(gate?.rollingAccuracy) : "—"} vs 75%
+                </span>
+              </div>
+              <div className="gate-bar" style={{ marginTop: 8 }}>
+                <span style={{ width: `${Math.round((gate?.progress || 0) * 100)}%` }} />
+              </div>
+            </div>
+            <div className="muted" style={{ marginTop: 12 }}>
+              Locked call:{" "}
+              <strong>
+                {live?.prediction?.ensemble_call || live?.ensemble?.arbiter?.call || "Waiting for entry"}
+              </strong>
+              {live?.prediction?.ensemble_call && live.prediction.ensemble_call !== "SKIP" ? (
+                <span className="num">
+                  {" "}
+                  · {((live.prediction.entry_price || 0) * 100).toFixed(1)}¢ · stake {money(live.prediction.stake)}
+                </span>
+              ) : null}
+            </div>
+          </div>
+        </div>
+        {error && <div className="error">{error}</div>}
+        {state?.feedErrors?.length ? <div className="error">{state.feedErrors[0]}</div> : null}
+      </section>
+
+      <section className="kpis">
+        <article className="kpi">
+          <div className="label">Paper bankroll</div>
+          <div className="value num">{money(state?.bankroll)}</div>
+          <div className="sub num">
+            PnL {money(stats?.pnl || 0)} · {pct(state?.bankroll && stats ? stats.pnl / (state.settings?.startingBankroll || 10000) : 0)}
+          </div>
+        </article>
+        <article className="kpi">
+          <div className="label">Live accuracy vs 75%</div>
+          <div className="value num">{(stats?.traded || 0) >= 5 ? pct(stats?.accuracy) : "—"}</div>
+          <div className="sub num">
+            {(stats?.traded || 0) < 5 ? `${stats?.traded || 0} live bet${(stats?.traded || 0) === 1 ? "" : "s"} · ` : ""}
+            Walk-forward {pct(back?.accuracy)} · target 75%
+          </div>
+        </article>
+        <article className="kpi">
+          <div className="label">Selectivity</div>
+          <div className="value num">{pct(stats?.selectivity)}</div>
+          <div className="sub num">
+            {stats?.traded ?? 0} traded · {stats?.skipped ?? 0} skipped
+          </div>
+        </article>
+        <article className="kpi">
+          <div className="label">Profit factor / streak</div>
+          <div className="value num">{(stats?.traded || 0) >= 5 && stats?.profitFactor != null ? stats.profitFactor.toFixed(2) : "—"}</div>
+          <div className="sub num">Win streak {stats?.winStreak ?? 0}</div>
+        </article>
+        <article className="kpi">
+          <div className="label">Tuning generation</div>
+          <div className="value num">{state?.model?.generation ?? "—"}</div>
+          <div className="sub">{state?.backtest?.message || "Idle"}</div>
+        </article>
+      </section>
+
+      <section className="charts">
+        <article className="panel">
+          <h3>Paper equity curve</h3>
+          <LineChart series={equitySeries} color="#1652F0" />
+          <div className="muted">Live paper bankroll only. Walk-forward equity stays in the backtest ledger and is not mixed into this curve.</div>
+        </article>
+        <article className="panel">
+          <h3>BTC price vs window strike</h3>
+          <LineChart series={btcSeries} color={ (live?.delta || 0) >= 0 ? "#00B67A" : "#E5484D"} strike={live?.btcOpen} />
+          <div className="muted">1-minute closes from {live?.candleSource || "exchange"} · dashed line is the window open strike.</div>
+        </article>
+      </section>
+
+      <h3 className="section-title">6-Bot Specialist War Room</h3>
+      <section className="bots">
+        {bots.map((bot) => {
+          const liveAcc = botStats[bot.id];
+          const btAcc = backBotStats[bot.id];
+          const weight = state?.model?.weights?.[bot.id];
+          return (
+            <article className="bot" key={bot.id}>
+              <header>
+                <div>
+                  <h4>{bot.name}</h4>
+                  <div className="role">{bot.role}</div>
+                </div>
+                <VoteBadge vote={bot.call || bot.vote} />
+              </header>
+              <div className="bar">
+                <span style={{ width: `${Math.round((bot.confidence || 0) * 100)}%` }} />
+              </div>
+              <div className="metrics">
+                <div>Confidence <strong className="num">{pct(bot.confidence)}</strong></div>
+                <div>Weight <strong className="num">{weight == null ? (bot.id === "arbiter" ? "meta" : "—") : pct(weight)}</strong></div>
+                <div>Live acc. <strong className="num">{liveAcc?.scored >= 5 ? pct(liveAcc.accuracy) : "—"}</strong></div>
+                <div>Backtest acc. <strong className="num">{btAcc?.scored >= 5 ? pct(btAcc.accuracy) : "—"}</strong></div>
+              </div>
+              <p>{bot.rationale}</p>
+            </article>
+          );
+        })}
+      </section>
+
+      <section className="panel" style={{ marginBottom: 14 }}>
+        <h3>Prediction & Resolution Ledger</h3>
+        <div className="tabs">
+          <button className={ledgerMode === "live" ? "active" : "ghost"} onClick={() => setLedgerMode("live")}>Live Paper</button>
+          <button className={ledgerMode === "backtest" ? "active" : "ghost"} onClick={() => setLedgerMode("backtest")}>Walk-Forward Backtest</button>
+          {["ALL", "WIN", "LOSS", "SKIP"].map((f) => (
+            <button key={f} className={filter === f ? "active" : "ghost"} onClick={() => setFilter(f)}>{f}</button>
+          ))}
+        </div>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Window</th>
+                <th>Call</th>
+                <th>Entry</th>
+                <th>BTC open → close</th>
+                <th>Result</th>
+                <th>PnL</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((row) => (
+                <FragmentRow
+                  key={`${row.mode}-${row.window_start}`}
+                  row={row}
+                  open={openRow === `${row.mode}-${row.window_start}`}
+                  onToggle={() =>
+                    setOpenRow(openRow === `${row.mode}-${row.window_start}` ? null : `${row.mode}-${row.window_start}`)
+                  }
+                />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section className="lab-grid">
+        <article className="panel">
+          <h3>Auto-Tuner & Calibration Lab</h3>
+          <div className="metrics" style={{ marginBottom: 12 }}>
+            {Object.entries(state?.model?.weights || {}).map(([k, v]) => (
+              <div key={k}>{k} <strong className="num">{pct(v)}</strong></div>
+            ))}
+            <div>Min confidence <strong className="num">{pct(state?.model?.thresholds?.minConfidence)}</strong></div>
+            <div>Min edge <strong className="num">{pct(state?.model?.thresholds?.minEdge)}</strong></div>
+            <div>Min consensus <strong className="num">{pct(state?.model?.thresholds?.minConsensus)}</strong></div>
+            <div>Favorite gate <strong className="num">{pct(state?.model?.thresholds?.minFavorite)}</strong></div>
+            <div>Kelly fraction <strong className="num">{pct(state?.model?.thresholds?.kellyFraction)}</strong></div>
+          </div>
+          <div className="chip-row" style={{ marginBottom: 12 }}>
+            <button className="primary" disabled={!!busy} onClick={() => post("/api/tune")}>
+              Run Auto-Tune Iteration
+            </button>
+            <button className="ghost" disabled={!!busy || state?.backtest?.running} onClick={() => post("/api/backtest", { hours: 24, generations: 5 })}>
+              Re-run Walk-Forward
+            </button>
+          </div>
+          <form
+            className="form-grid"
+            onSubmit={(e) => {
+              e.preventDefault();
+              post("/api/settings", {
+                startingBankroll: Number(settings.startingBankroll),
+                maxStakePct: Number(settings.maxStakePct),
+                kellyFraction: Number(settings.kellyFraction),
+                entrySeconds: Number(settings.entrySeconds),
+              });
+            }}
+          >
+            <label>Starting bankroll
+              <input className="num" value={settings?.startingBankroll ?? ""} onChange={(e) => setSettings({ ...settings, startingBankroll: e.target.value })} />
+            </label>
+            <label>Max stake %
+              <input className="num" value={settings?.maxStakePct ?? ""} onChange={(e) => setSettings({ ...settings, maxStakePct: e.target.value })} />
+            </label>
+            <label>Kelly fraction
+              <input className="num" value={settings?.kellyFraction ?? ""} onChange={(e) => setSettings({ ...settings, kellyFraction: e.target.value })} />
+            </label>
+            <label>Entry seconds
+              <input className="num" value={settings?.entrySeconds ?? ""} onChange={(e) => setSettings({ ...settings, entrySeconds: e.target.value })} />
+            </label>
+            <button className="primary" type="submit">Save paper controls</button>
+            <button className="ghost" type="button" onClick={() => post("/api/reset-bankroll")}>Reset paper bankroll</button>
+          </form>
+        </article>
+        <article className="panel">
+          <h3>Tuning History</h3>
+          <div className="timeline">
+            {(state?.tuningLog || []).map((row) => (
+              <article key={row.id}>
+                <strong>Gen {row.generation}</strong> · {row.mode} · {new Date(row.ts).toLocaleString()}
+                <div className="muted">{row.reason}</div>
+                <div className="num">
+                  Accuracy {pct(row.before_accuracy)} → {pct(row.after_accuracy)} · PnL {money(row.before_pnl)} → {money(row.after_pnl)}
+                </div>
+              </article>
+            ))}
+            {!state?.tuningLog?.length && <div className="muted">Tuning generations will appear after the walk-forward run.</div>}
+          </div>
+        </article>
+      </section>
+
+      <p className="footer-note">
+        Paper trading only. No real-money orders are sent. Live grading prefers Polymarket’s resolved Up/Down outcome and records Coinbase/Kraken BTC open and close for cross-check.
+        Polymarket settles these markets on Chainlink BTC/USD 60-second TWAP, so spot and official outcomes can disagree on tight windows. Walk-forward metrics are isolated from live paper results.
+        {state?.backtestSummary ? ` Backtest source: ${state.backtestSummary.candleSource}, ${state.backtestSummary.windows} windows.` : ""}
+      </p>
+    </div>
+  );
+}
+
+function FragmentRow({ row, open, onToggle }) {
+  return (
+    <>
+      <tr>
+        <td>
+          <div>{windowLabel(row.window_start)}</div>
+          <a href={row.polymarket_url} target="_blank" rel="noreferrer">{row.slug}</a>
+        </td>
+        <td><VoteBadge vote={row.ensemble_call || "—"} /></td>
+        <td className="num">{row.ensemble_call === "SKIP" || row.entry_price == null ? "—" : `${(row.entry_price * 100).toFixed(1)}¢`}</td>
+        <td className="num">{px(row.btc_open)} → {px(row.btc_close)}</td>
+        <td><span className={`chip ${row.result === "WIN" ? "up" : row.result === "LOSS" ? "down" : "skip"}`}>{row.result}</span></td>
+        <td className="num">{row.pnl == null ? "—" : money(row.pnl)}</td>
+        <td><button className="expand" onClick={onToggle}>{open ? "Hide" : "Votes"}</button></td>
+      </tr>
+      {open && (
+        <tr>
+          <td colSpan={7}>
+            <div className="vote-detail">
+              {(row.votes || []).map((vote) => (
+                <article key={vote.id}>
+                  <strong>{vote.name}</strong> <VoteBadge vote={vote.call || vote.vote} />
+                  <div className="muted">{vote.rationale}</div>
+                </article>
+              ))}
+            </div>
+            <div className="muted">
+              Outcome source: {row.outcome_source || "pending"} · spot {row.spot_outcome || "—"} · Polymarket {row.poly_outcome || "—"}
+              {row.skip_reason ? ` · ${row.skip_reason}` : ""}
+            </div>
+          </td>
+        </tr>
+      )}
+    </>
+  );
+}
