@@ -174,7 +174,75 @@ function stackedProb(row, model) {
   return clamp(logistic(logitValue / temperature), 0.02, 0.98);
 }
 
+function residualVector(row, offsetId, omit = null) {
+  const offset = logit(row.botProbs?.[offsetId] ?? 0.5);
+  const features = row.features || [];
+  const delta = (id) => (omit === id || id === offsetId ? 0 : logit(row.botProbs?.[id] ?? 0.5) - offset);
+  return [
+    delta("strike"),
+    delta("trajectory"),
+    delta("smartmoney"),
+    delta("crossvenue"),
+    delta("volregime"),
+    omit === "strike" ? 0 : features[5] ?? 0,
+    omit === "trajectory" ? 0 : features[6] ?? 0,
+    omit === "volregime" ? 0 : features[7] ?? 0,
+    features[8] ?? 0,
+    features[9] ?? 0,
+    features[10] ?? 0,
+  ];
+}
+
+function fitResidual(rows, offsetId, omit = null, l2 = 2) {
+  const vectors = rows.map((row) => residualVector(row, offsetId, omit));
+  const scaler = fitScaler(vectors);
+  const dim = vectors[0]?.length || 0;
+  const weights = Array(dim).fill(0);
+  let bias = 0;
+  const lr = 0.12;
+  for (let epoch = 0; epoch < 400; epoch++) {
+    const gradW = Array(dim).fill(0);
+    let gradB = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const x = scaleVector(vectors[i], scaler);
+      let z = logit(rows[i].botProbs?.[offsetId] ?? 0.5) + bias;
+      for (let j = 0; j < dim; j++) z += weights[j] * x[j];
+      const err = logistic(z) - (rows[i].outcome === "UP" ? 1 : 0);
+      gradB += err;
+      for (let j = 0; j < dim; j++) gradW[j] += err * x[j];
+    }
+    const n = Math.max(rows.length, 1);
+    bias -= lr * (gradB / n);
+    for (let j = 0; j < dim; j++) weights[j] -= lr * (gradW[j] / n + l2 * weights[j]);
+  }
+  return { scaler, bias, weights, offsetId, omit };
+}
+
+function residualLogit(row, residual, scale) {
+  const offsetId = residual.offsetId;
+  const x = scaleVector(residualVector(row, offsetId, residual.omit), residual.scaler);
+  let z = residual.bias;
+  for (let j = 0; j < residual.weights.length; j++) z += residual.weights[j] * x[j];
+  return logit(row.botProbs?.[offsetId] ?? 0.5) + scale * z;
+}
+
+function residualProb(row, model) {
+  if (!model?.residual) return null;
+  const temperature = model.temperature > 0 ? model.temperature : 1;
+  return clamp(logistic(residualLogit(row, model.residual, model.residual.scale) / temperature), 0.02, 0.98);
+}
+
 function blendProb(stack, row, blend) {
+  if (blend?.weights) {
+    let mixed = (blend.weights.stack || 0) * stack;
+    let mass = blend.weights.stack || 0;
+    for (const id of SPECIALIST_IDS) {
+      const weight = blend.weights[id] || 0;
+      mixed += weight * (row.botProbs?.[id] ?? 0.5);
+      mass += weight;
+    }
+    return clamp(mass > 0 ? mixed / mass : stack, 0.02, 0.98);
+  }
   if (!blend?.specialistId || !(blend.alpha > 0)) return stack;
   const specialist = row.botProbs?.[blend.specialistId] ?? 0.5;
   return clamp((1 - blend.alpha) * stack + blend.alpha * specialist, 0.02, 0.98);
@@ -201,28 +269,29 @@ function matchesEverySpecialist(candidate, specialists) {
   );
 }
 
-function chooseBlend(holdRows, model, omit = null) {
-  const specialists = SPECIALIST_IDS.filter((id) => id !== omit).map((id) => ({
+function chooseResidual(fitRows, holdRows, omit = null) {
+  const active = SPECIALIST_IDS.filter((id) => id !== omit);
+  const specialists = active.map((id) => ({
     id,
     ...scoreRows(holdRows, (row) => row.botProbs?.[id] ?? 0.5),
   }));
-  const stack = { id: "stack", alpha: 0, ...scoreRows(holdRows, (row) => stackedProb(row, model)) };
-  const candidates = [
-    stack,
-    ...specialists.map((specialist) => ({ ...specialist, alpha: 1 })),
-  ];
+  const offsetId = omit === "smartmoney" || !active.includes("smartmoney") ? active[0] : "smartmoney";
+  const fitted = fitResidual(fitRows, offsetId, omit);
+  const candidates = [];
+  for (const scale of [0, 0.1, 0.2, 0.25, 0.35, 0.5, 0.75, 1]) {
+    const scored = scoreRows(holdRows, (row) =>
+      clamp(logistic(residualLogit(row, fitted, scale)), 0.02, 0.98)
+    );
+    candidates.push({ scale, ...scored });
+  }
   const eligible = candidates.filter((candidate) => matchesEverySpecialist(candidate, specialists));
   const pool = eligible.length ? eligible : candidates;
-  pool.sort((a, b) => a.brier - b.brier || b.accuracy - a.accuracy || (a.id === "stack" ? -1 : 1));
+  pool.sort((a, b) => a.brier - b.brier || b.accuracy - a.accuracy || a.scale - b.scale);
   const winner = pool[0];
-  if (winner.id === "stack") {
-    return { specialistId: null, alpha: 0, holdout: winner, best: specialists.slice().sort((a, b) => a.brier - b.brier)[0] };
-  }
   return {
-    specialistId: winner.id,
-    alpha: 1,
+    residual: { ...fitted, scale: winner.scale },
     holdout: winner,
-    best: specialists.find((specialist) => specialist.id === winner.id),
+    choice: winner.scale > 0 ? "smartmoney-residual-stack" : "specialist-offset",
   };
 }
 
@@ -230,8 +299,9 @@ export function predictMeta(features, meta, botProbs = null) {
   if (!meta?.weights || !meta?.scaler || !meta?.skills) return null;
   const row = { features, botProbs: botProbs || {} };
   const stack = stackedProb(row, meta);
+  const residual = residualProb(row, meta);
   return {
-    probUp: blendProb(stack, row, meta.blend),
+    probUp: residual ?? blendProb(stack, row, meta.blend),
     stackProb: stack,
   };
 }
@@ -251,7 +321,7 @@ export function trainMetaModel(rows, { omit = null } = {}) {
     x: scaleVector(scaledFit[idx], scaler),
     y: row.outcome === "UP" ? 1 : 0,
   }));
-  const fitted = fitLogistic(samples);
+  const fitted = fitLogistic(samples, { l2: 0.06, lr: 0.15, epochs: 360 });
   const calSource = holdRows.length >= 12 ? holdRows : fitRows;
   const draft = {
     scaler,
@@ -276,9 +346,35 @@ export function trainMetaModel(rows, { omit = null } = {}) {
     calibratedOn: calSource.length,
     omit,
   };
-  const blend = chooseBlend(calSource, model, omit);
-  model.blend = { specialistId: blend.specialistId, alpha: blend.alpha };
-  model.holdout = blend.holdout;
+  const chosen = chooseResidual(fitRows, calSource, omit);
+  model.residual = chosen.residual;
+  model.blend = { specialistId: null, alpha: 0 };
+  model.holdout = chosen.holdout;
+  model.holdoutChoice = chosen.choice;
+  const tempered = fitTemperature(
+    calSource.map((row) => residualLogit(row, model.residual, model.residual.scale)),
+    calSource.map((row) => (row.outcome === "UP" ? 1 : 0))
+  );
+  const specialists = SPECIALIST_IDS.filter((id) => id !== omit).map((id) => ({
+    id,
+    ...scoreRows(calSource, (row) => row.botProbs?.[id] ?? 0.5),
+  }));
+  const temperedScore = scoreRows(calSource, (row) =>
+    clamp(logistic(residualLogit(row, model.residual, model.residual.scale) / tempered.temperature), 0.02, 0.98)
+  );
+  const untemperedScore = scoreRows(calSource, (row) =>
+    clamp(logistic(residualLogit(row, model.residual, model.residual.scale)), 0.02, 0.98)
+  );
+  if (
+    matchesEverySpecialist(temperedScore, specialists) &&
+    temperedScore.brier <= untemperedScore.brier + 1e-12
+  ) {
+    model.temperature = tempered.temperature;
+    model.calibrationNll = tempered.nll;
+  } else {
+    model.temperature = 1;
+    model.calibrationNll = null;
+  }
   return model;
 }
 

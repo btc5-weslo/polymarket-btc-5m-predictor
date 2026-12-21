@@ -30,14 +30,13 @@ import {
   fetchClobBook,
   fetchClobMidpoint,
   fetchPolymarketEvent,
-  fetchPriceHistory,
+  fetchPriceAsOf,
   fetchSpotAt,
   fetchWindowPath,
   fetchSpotBook,
   fetchTicker,
   fetchTrades,
   fetchVenueTape,
-  priceAtOrBefore,
   slugFor,
   windowStartUnix,
 } from "./feeds.mjs";
@@ -70,7 +69,7 @@ let loopTimer = null;
 let ticking = false;
 const pathSamples = new Map();
 const OFFICIAL_WAIT_SEC = 480;
-const BACKTEST_RULES = "six-bot-strike-stack-72h-holdout-winner-loo";
+const BACKTEST_RULES = "six-bot-strike-stack-72h-asof-residual-loo";
 
 function nowSec() {
   return Math.floor(Date.now() / 1000);
@@ -662,11 +661,14 @@ export async function runWalkForward({ hours = 72, generations = 1 } = {}) {
         w.polyOutcome = event.polyOutcome;
         w.title = event.title;
         if (event.upTokenId) {
-          const history = await fetchPriceHistory(event.upTokenId, { interval: "1d", bucketSeconds: 60 });
           const entryTs = w.windowStart + LOCK_AT_SECONDS;
-          w.entryUp = priceAtOrBefore(history, entryTs);
-          if (w.entryUp != null) w.entryDown = 1 - w.entryUp;
-          const openUp = priceAtOrBefore(history, w.windowStart);
+          const [entryUp, entryDown, openUp] = await Promise.all([
+            fetchPriceAsOf(event.upTokenId, entryTs),
+            event.downTokenId ? fetchPriceAsOf(event.downTokenId, entryTs) : Promise.resolve(null),
+            fetchPriceAsOf(event.upTokenId, w.windowStart),
+          ]);
+          w.entryUp = entryUp;
+          w.entryDown = entryDown ?? (entryUp != null ? 1 - entryUp : null);
           w.openUp = openUp;
           w.official = Boolean(event.polyOutcome);
         }
@@ -853,7 +855,7 @@ export async function runWalkForward({ hours = 72, generations = 1 } = {}) {
         pricedWindows: persisted.filter((row) => row.entryPrice != null).length,
         spot90Windows: windows.filter((w) => w.spot90 != null).length,
         split: "chronological 75/25; meta-model and Platt fit on train only",
-        lookahead: "features use Kraken spot at t=90s when available and only 1m candles closed by t=90s; logistic coefficients use the first 75% of train and temperature scaling uses the remaining train holdout; validation is never used for fitting",
+        lookahead: "features use Kraken spot at t=90s when available and only 1m candles closed by t=90s; Polymarket prices are as-of the 90s lock; logistic coefficients use the first 75% of train and temperature scaling uses the remaining train holdout; validation is never used for fitting",
         calibration: current.meta?.calibration || null,
         temperature: current.meta?.temperature ?? null,
         blend: current.meta?.blend || null,

@@ -9,7 +9,7 @@ Live paper-trading dashboard for Polymarket `btc-updown-5m-<window_start>` marke
 - **SmartMoneyBot** — Polymarket CLOB imbalance, odds drift, and fair-value divergence
 - **CrossVenueFlowBot** — strike-anchored volume flow, CLV, and live multi-exchange lead-lag
 - **VolatilityRegimeBot** — trend versus reversion regime, with trust factors for the arbiter
-- **ChiefArbiterBot** — walk-forward stacked logistic model, holdout calibration, and Brier-skill downweighting
+- **ChiefArbiterBot** — walk-forward stacked logistic model with a holdout-selected residual around the strongest specialist, plus Brier-skill downweighting
 
 ## Run
 
@@ -25,7 +25,7 @@ The server binds to `0.0.0.0:$PORT`. The desk stays in paper mode and never plac
 
 - Polymarket Gamma and CLOB for the active 5-minute event, odds, and resolution
 - Coinbase, Kraken, Bitstamp, and Binance.US spot feeds
-- Walk-forward backtests use real historical candles, Kraken path prices at 30s/60s/90s, and Polymarket prices/resolutions
+- Walk-forward backtests use real historical candles, Kraken path prices at 30s/60s/90s, and Polymarket prices as of the 90-second lock
 
 ## Resolution
 

@@ -148,11 +148,38 @@ export async function fetchClobMidpoint(tokenId) {
   return num(data.mid);
 }
 
-export async function fetchPriceHistory(tokenId, { interval = "6h", bucketSeconds = 60 } = {}) {
+export async function fetchPriceHistory(tokenId, { interval = "6h", bucketSeconds = 60, start = null, end = null } = {}) {
   if (!tokenId) return [];
-  const url = `https://data-api.polymarket.com/v2/prices-history?tokenId=${encodeURIComponent(tokenId)}&interval=${interval}&bucketSeconds=${bucketSeconds}`;
-  const data = await fetchJson(url, { timeout: 12000 });
+  const params = new URLSearchParams({ token_id: String(tokenId) });
+  if (start != null) params.set("start", String(Math.floor(start)));
+  if (end != null) params.set("end", String(Math.floor(end)));
+  if (start == null && end == null) {
+    params.set("interval", interval);
+    params.set("bucket_seconds", String(bucketSeconds));
+  } else if (bucketSeconds) {
+    params.set("bucket_seconds", String(bucketSeconds));
+  }
+  const data = await fetchJson(`https://data-api.polymarket.com/v2/prices-history?${params}`, { timeout: 12000 });
   return Array.isArray(data?.data) ? data.data : [];
+}
+
+export async function fetchPriceAsOf(tokenId, ts) {
+  if (!tokenId || !Number.isFinite(ts)) return null;
+  const asOf = Math.floor(ts);
+  const data = await fetchJson(
+    `https://data-api.polymarket.com/v2/prices-history?token_id=${encodeURIComponent(tokenId)}&as_of=${asOf}`,
+    { timeout: 12000 }
+  );
+  const point = Array.isArray(data?.data) ? data.data[0] : null;
+  const price = num(point?.price);
+  if (price != null && price > 0.01 && price < 0.99 && point.timestamp <= asOf) return price;
+  const history = await fetchPriceHistory(tokenId, { start: asOf - 180, end: asOf, bucketSeconds: 60 });
+  let chosen = null;
+  for (const row of history) {
+    const candidate = num(row.price);
+    if (row.timestamp <= asOf && candidate != null && candidate > 0.01 && candidate < 0.99) chosen = candidate;
+  }
+  return chosen;
 }
 
 export function priceAtOrBefore(history, ts) {
