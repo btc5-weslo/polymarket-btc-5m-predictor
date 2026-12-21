@@ -12,7 +12,7 @@ export function eventUrl(windowStart) {
   return `https://polymarket.com/event/${slugFor(windowStart)}`;
 }
 
-async function fetchJson(url, { timeout = 10000, retries = 2 } = {}) {
+async function fetchJson(url, { timeout = 4000, retries = 2 } = {}) {
   let lastErr = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     const ctrl = new AbortController();
@@ -166,21 +166,23 @@ export async function fetchPriceHistory(tokenId, { interval = "6h", bucketSecond
   return Array.isArray(data?.data) ? data.data : [];
 }
 
-export async function fetchPriceAsOf(tokenId, ts) {
+export async function fetchPriceAsOf(tokenId, ts, { minTs = null } = {}) {
   if (!tokenId || !Number.isFinite(ts)) return null;
   const asOf = Math.floor(ts);
+  const floor = minTs == null ? asOf - 20 : Math.max(Math.floor(minTs), asOf - 25);
   const data = await fetchJson(
-    `https://data-api.polymarket.com/v2/prices-history?token_id=${encodeURIComponent(tokenId)}&as_of=${asOf}`,
-    { timeout: 12000 }
+    `https://data-api.polymarket.com/v2/prices-history?token_id=${encodeURIComponent(tokenId)}&start=${floor}&end=${asOf}&fidelity=1`,
+    { timeout: 12000, retries: 2 }
   );
-  const point = Array.isArray(data?.data) ? data.data[0] : null;
-  const price = num(point?.price);
-  if (price != null && price > 0.01 && price < 0.99 && point.timestamp <= asOf) return price;
-  const history = await fetchPriceHistory(tokenId, { start: asOf - 180, end: asOf, bucketSeconds: 60 });
   let chosen = null;
-  for (const row of history) {
+  let chosenTs = -1;
+  for (const row of Array.isArray(data?.data) ? data.data : []) {
     const candidate = num(row.price);
-    if (row.timestamp <= asOf && candidate != null && candidate > 0.01 && candidate < 0.99) chosen = candidate;
+    const stamp = Number(row.timestamp);
+    if (stamp >= floor && stamp <= asOf && candidate != null && candidate > 0.01 && candidate < 0.99 && stamp >= chosenTs) {
+      chosen = candidate;
+      chosenTs = stamp;
+    }
   }
   return chosen;
 }
@@ -514,13 +516,13 @@ async function venueSnapshot(name, tickerFn, bookFn, tradesFn) {
 }
 
 export async function fetchVenueTape() {
-  const settled = await Promise.all([
+  const settled = await Promise.allSettled([
     venueSnapshot("coinbase", coinbaseTicker, coinbaseBook, coinbaseTrades),
     venueSnapshot("kraken", krakenTicker, krakenBook, krakenTrades),
     venueSnapshot("bitstamp", bitstampTicker, bitstampBook, bitstampTrades),
     venueSnapshot("binanceus", binanceTicker, binanceBook, binanceTrades),
   ]);
-  const venues = settled.filter(Boolean);
+  const venues = settled.map((result) => (result.status === "fulfilled" ? result.value : null)).filter(Boolean);
   if (!venues.length) throw new Error("All spot venues failed");
   const prices = venues.map((v) => v.price).filter((p) => p > 0).sort((a, b) => a - b);
   const mid = Math.floor(prices.length / 2);
@@ -657,7 +659,7 @@ export async function fetchVenueCandles({ lookbackSec = 7 * 86400 } = {}) {
   return { venues, errors, start, end };
 }
 
-export async function fetchKrakenMarks(windowStart, offsets = [60, 90, 120, 150, 180, 210, 225]) {
+export async function fetchKrakenMarks(windowStart, offsets = [30, 45, 60, 75, 90]) {
   const maxOffset = Math.max(...offsets);
   let since = Math.floor((windowStart - 75) * 1e9);
   const best = Object.fromEntries(offsets.map((offset) => [offset, null]));

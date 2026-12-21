@@ -1,20 +1,25 @@
-export const ENTRY_SECONDS = [90, 120, 150, 180, 210, 225];
+export const SIGNAL_CUTOFF_SECONDS = 90;
+export const ENTRY_SECONDS = [30, 45, 60, 75, 90];
 
 export const DEFAULT_POLICY = {
-  pMin: 0.78,
-  minEdge: 0.025,
-  maxEntry: 0.82,
-  minEntry: 0.16,
-  ultraProb: 0.9,
-  ultraMaxEntry: 0.88,
-  zMin: 0.85,
-  minConsensus: 0.8,
+  pMin: 0.6,
+  minEdge: 0.01,
+  maxEntry: 0.75,
+  minEntry: 0.6,
+  rawMin: 0.6,
+  rawMax: 0.74,
+  minMove: 0.0004,
+  assumedProb: null,
+  ultraProb: 1,
+  ultraMaxEntry: 0.75,
+  zMin: 0.35,
+  minConsensus: 0.6,
   kellyFraction: 0.18,
   maxStakePct: 0.008,
   spreadBuffer: 0.01,
   drawdownPause: 0.03,
   lossHalveAfter: 2,
-  entrySeconds: ENTRY_SECONDS,
+  entrySeconds: [90],
 };
 
 export function sideOf(probability) {
@@ -40,6 +45,8 @@ export function evaluateSniper({
   drawdown = 0,
   marketClosed = false,
   feedDown = false,
+  spot = null,
+  strike = null,
 }) {
   const reasons = [];
   if (marketClosed) reasons.push("Polymarket market is already closed");
@@ -50,10 +57,18 @@ export function evaluateSniper({
   const entryPrice = rawPrice == null ? null : Math.min(0.99, rawPrice + Math.max(0, spread || 0) / 2 + policy.spreadBuffer);
   const consensus = consensusOf(specialists, side);
   const edge = entryPrice == null ? null : sideProb - entryPrice;
+  const move = spot > 0 && strike > 0 ? (spot - strike) / strike : 0;
+  const alignedMove = side === "UP" ? move : -move;
   const coinFlip = Math.abs(zScore) < policy.zMin || sideProb < policy.pMin;
-  const priceCap = sideProb >= policy.ultraProb ? policy.ultraMaxEntry : policy.maxEntry;
+  const priceCap = Math.min(policy.maxEntry, 0.78);
+  const rawFloor = policy.rawMin ?? policy.minEntry;
+  const rawCeiling = policy.rawMax ?? priceCap;
 
   if (!reasons.length && coinFlip) reasons.push("coin flip protected");
+  if (!reasons.length && alignedMove < (policy.minMove ?? 0)) reasons.push("spot has not confirmed the side");
+  if (!reasons.length && rawPrice != null && (rawPrice < rawFloor || rawPrice > rawCeiling)) {
+    reasons.push(`raw ${(rawPrice * 100).toFixed(1)}¢ is outside the payable band`);
+  }
   if (!reasons.length && consensus < policy.minConsensus) reasons.push("specialist consensus veto");
   if (!reasons.length && (entryPrice == null || entryPrice <= 0.01 || entryPrice >= 0.99)) {
     reasons.push("no executable Polymarket price");
@@ -115,16 +130,25 @@ export function evaluateSniper({
 
 export function policyGrid() {
   const grid = [];
-  for (const pMin of [0.75, 0.78, 0.8, 0.82, 0.85]) {
-    for (const minEdge of [0.015, 0.025, 0.035]) {
-      for (const maxEntry of [0.78, 0.82, 0.85]) {
-        for (const zMin of [0.7, 0.9, 1.15]) {
+  for (const entrySeconds of [[90], [75, 90], [45, 90]]) {
+    for (const [rawMin, rawMax] of [[0.62, 0.72], [0.68, 0.74], [0.6, 0.75]]) {
+      for (const minMove of [0.0004, 0.0008]) {
+        for (const assumedProb of [0.74, 0.78]) {
+          const maxEntry = Math.min(0.78, rawMax + 0.02);
           grid.push({
             ...DEFAULT_POLICY,
-            pMin,
-            minEdge,
+            pMin: 0.7,
+            minEdge: 0.02,
+            rawMin,
+            rawMax,
+            minMove,
+            assumedProb,
+            minEntry: rawMin,
             maxEntry,
-            zMin,
+            ultraMaxEntry: maxEntry,
+            zMin: 0,
+            minConsensus: 0,
+            entrySeconds,
           });
         }
       }

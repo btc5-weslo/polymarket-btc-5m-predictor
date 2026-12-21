@@ -19,7 +19,7 @@ function fmtLockIn(sec) {
   const s = Math.max(0, Math.floor(sec || 0));
   const m = Math.floor(s / 60);
   const r = s % 60;
-  return `${m}:${String(r).padStart(2, "0")}`;
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
 }
 
 function windowLabel(ts) {
@@ -148,8 +148,13 @@ export default function App() {
   const bots = lockedNow && live?.prediction?.votes?.length ? live.prediction.votes : live?.ensemble?.votes || [];
   const elapsed =
     live?.windowStart != null ? Math.max(0, Math.floor(Date.now() / 1000) - live.windowStart) : live?.elapsed ?? null;
-  const sniperStatus = live?.sniperStatus || (lockedNow ? "LOCKED" : "WATCHING");
-  const passIn = elapsed == null ? null : Math.max(0, 225 - elapsed);
+  const sniperStatus = live?.sniperStatus || (lockedNow ? "LOCKED" : "WATCHING (0–90s)");
+  const signalLeft = elapsed == null ? null : Math.max(0, 90 - elapsed);
+  const lockedElapsed =
+    live?.prediction?.locked_at && live?.windowStart ? live.prediction.locked_at / 1000 - live.windowStart : null;
+  const entryPx = live?.prediction?.entry_price;
+  const payout = entryPx > 0 ? 1 / entryPx : null;
+  const winRoi = entryPx > 0 ? (1 - entryPx) / entryPx : null;
   const botStats = Object.fromEntries((state?.liveBots || []).map((b) => [b.bot_id, b]));
   const backBotStats = Object.fromEntries((state?.backBots || []).map((b) => [b.bot_id, b]));
 
@@ -199,9 +204,9 @@ export default function App() {
             </div>
           </div>
           <div>
-            <div className="kicker">Time remaining</div>
-            <div className="countdown num">{fmtCountdown(live?.secondsLeft)}</div>
-            <div className="muted">Window closes on the 5-minute boundary</div>
+            <div className="kicker">0–90s Signal Window</div>
+            <div className="countdown num">{signalLeft == null ? "—" : fmtLockIn(signalLeft)}</div>
+            <div className="muted">Hard cutoff at 01:30 · window closes in {fmtCountdown(live?.secondsLeft)}</div>
             <div className="gate">
               <div className="chip-row">
                 <span className="chip paper">{gate?.label || "Paper Mode locked"}</span>
@@ -221,18 +226,16 @@ export default function App() {
                     {live?.prediction?.ensemble_call || "—"}
                   </div>
                   <div className="muted num">
-                    {((live.prediction.entry_price || 0) * 100).toFixed(1)}¢ · stake {money(live.prediction.stake)} · {live.prediction.conviction_tier || "—"}-tier · confidence {pct(live.prediction.confidence)} · this call stays fixed
+                    Locked At {lockedElapsed == null ? "—" : fmtLockIn(lockedElapsed)} · {((entryPx || 0) * 100).toFixed(1)}¢ · {payout == null ? "—" : `${payout.toFixed(2)}x`} · win payout {winRoi == null ? "—" : pct(winRoi, 0)} · stake {money(live.prediction.stake)} · this call stays fixed
                   </div>
                 </>
               ) : sniperStatus.startsWith("PASSED") || sniperStatus === "SKIPPED" ? (
                 <>
-                  <span className="chip skip">{sniperStatus === "SKIPPED" ? "SKIPPED" : "PASSED — COIN FLIP PROTECTED"}</span>
-                  <div className="muted">{live?.prediction?.skip_reason || "No sniper gate cleared before 03:45"}</div>
+                  <span className="chip skip">{sniperStatus}</span>
+                  <div className="muted">{live?.prediction?.rationale || live?.prediction?.skip_reason || "Frozen at the 90-second cutoff"}</div>
                 </>
               ) : (
-                <div className="muted num">
-                  WATCHING · sniper window 01:30–03:45 · pass deadline in {fmtLockIn(passIn)}
-                </div>
+                <div className="muted num">WATCHING (0–90s) · {fmtLockIn(signalLeft)} left before the cutoff</div>
               )}
             </div>
           </div>
@@ -376,6 +379,8 @@ export default function App() {
                 <th>Traded accuracy</th>
                 <th>Traded / windows</th>
                 <th>Passed</th>
+                <th>Avg entry</th>
+                <th>Avg win payout</th>
                 <th>Brier</th>
                 <th>PnL</th>
                 <th>Profit factor</th>
@@ -393,6 +398,8 @@ export default function App() {
                   <td className="num">{row?.traded ? `${row.wins}/${row.traded} · ${pct(row.accuracy)}` : "—"}</td>
                   <td className="num">{row ? `${row.traded}/${row.windows}` : "—"}</td>
                   <td className="num">{row?.passed ?? "—"}</td>
+                  <td className="num">{row?.avgEntry == null ? "—" : `${(row.avgEntry * 100).toFixed(1)}¢`}</td>
+                  <td className="num">{row?.avgWinRoi == null ? "—" : pct(row.avgWinRoi, 0)}</td>
                   <td className="num">{row?.brier == null ? "—" : row.brier.toFixed(3)}</td>
                   <td className="num">{row?.pnl == null ? "—" : money(row.pnl)}</td>
                   <td className="num">{row?.profitFactor == null ? "—" : row.profitFactor.toFixed(2)}</td>
@@ -450,7 +457,7 @@ export default function App() {
               : "Untouched-test specialist comparison will appear after the walk-forward run."}
           </div>
           <div className="metrics" style={{ marginBottom: 12 }}>
-            <div>Sniper window <strong className="num">01:30–03:45</strong></div>
+            <div>Signal window <strong className="num">00:00–01:30</strong></div>
             <div>P min <strong className="num">{pct(state?.model?.meta?.policy?.pMin ?? state?.backtestSummary?.policy?.pMin)}</strong></div>
             <div>Max stake <strong className="num">{pct(state?.model?.thresholds?.maxStakePct)}</strong></div>
           </div>
@@ -483,7 +490,7 @@ export default function App() {
               <input className="num" value={settings?.kellyFraction ?? ""} onChange={(e) => setSettings({ ...settings, kellyFraction: e.target.value })} />
             </label>
             <label>Sniper deadline
-              <input className="num" value="225 seconds" readOnly />
+              <input className="num" value="90 seconds" readOnly />
             </label>
             <button className="primary" type="submit">Save paper controls</button>
             <button className="ghost" type="button" onClick={() => post("/api/reset-bankroll")}>Reset paper bankroll</button>

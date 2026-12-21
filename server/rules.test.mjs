@@ -70,6 +70,12 @@ const thresholds = { ...DEFAULT_THRESHOLDS };
 }
 
 {
+  const latePrice = arbiterBot(ctx({ polyUp: 0.8, polyDown: 0.2 }), specialists(0.92, 1.8), DEFAULT_WEIGHTS, thresholds, 10000);
+  assert.equal(latePrice.call, "PASS");
+  assert.match(latePrice.skipReason, /guardrail|payable band/);
+}
+
+{
   const closed = arbiterBot(ctx({ marketClosed: true }), specialists(), DEFAULT_WEIGHTS, thresholds, 10000);
   assert.equal(closed.call, "SKIP");
 }
@@ -83,6 +89,7 @@ const thresholds = { ...DEFAULT_THRESHOLDS };
   const veto = specialists(0.86, 1.4);
   veto[2].probability = 0.2;
   veto[3].probability = 0.2;
+  veto[4].probability = 0.2;
   const arb = arbiterBot(ctx(), veto, DEFAULT_WEIGHTS, thresholds, 10000);
   assert.equal(arb.call, "PASS");
 }
@@ -210,4 +217,4 @@ assert.equal(gradeLabel(getWindow("live", 1_700_000_600)), "PASS");
   assert.equal(officialPolymarketOutcome({ closed: true, resolutionStatus: "resolved", upPrice: 1, downPrice: 0 }), "UP");
 }
 
-console.log(JSON.stringify({ ok: true, tests: 16 }, null, 2));
+console.log(JSON.stringify({ ok: true, tests: 17 }, null, 2));

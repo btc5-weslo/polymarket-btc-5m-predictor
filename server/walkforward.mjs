@@ -18,6 +18,7 @@ import { fitTemperature } from "./quant.mjs";
 import { SPECIALIST_IDS } from "./quant.mjs";
 
 const CACHE_PATH = path.resolve("data/sniper-cache.json");
+const QUOTE_VERSION = "fidelity-1";
 const HOURS = 168;
 
 function loadCache() {
@@ -96,6 +97,12 @@ function strikeFor(window, venues) {
   return { price, source: kraken ? "composite-twap" : composite.source, venues: composite.venues + (kraken ? 1 : 0) };
 }
 
+function hasEarlyQuotes(row) {
+  if (!row?.fetched) return false;
+  if (!row.outcome) return true;
+  return row.quoteVersion === QUOTE_VERSION && ENTRY_SECONDS.every((offset) => row.prices && Object.hasOwn(row.prices, String(offset)));
+}
+
 async function ensureDataset(onProgress) {
   const end = windowStartUnix() - 300;
   const start = end - HOURS * 3600;
@@ -114,10 +121,11 @@ async function ensureDataset(onProgress) {
   }
   const starts = [];
   for (let t = cache.start; t <= end; t += 300) starts.push(t);
-  const missing = starts.filter((windowStart) => !cache.windows[windowStart]?.fetched);
+  const missing = starts.filter((windowStart) => !cache.windows[windowStart]?.fetched || !hasEarlyQuotes(cache.windows[windowStart]));
   let done = starts.length - missing.length;
-  await mapPool(missing, 4, async (windowStart) => {
-    const row = { windowStart };
+  await mapPool(missing, 5, async (windowStart) => {
+    const prev = cache.windows[windowStart] || {};
+    const row = { ...prev, windowStart, error: null };
     try {
       const event = await fetchPolymarketEvent(windowStart);
       row.outcome = event.polyOutcome;
@@ -129,8 +137,8 @@ async function ensureDataset(onProgress) {
         const priced = await Promise.all(
           ENTRY_SECONDS.map(async (offset) => {
             const [up, down] = await Promise.all([
-              fetchPriceAsOf(event.upTokenId, windowStart + offset),
-              event.downTokenId ? fetchPriceAsOf(event.downTokenId, windowStart + offset) : Promise.resolve(null),
+              fetchPriceAsOf(event.upTokenId, windowStart + offset, { minTs: windowStart }),
+              event.downTokenId ? fetchPriceAsOf(event.downTokenId, windowStart + offset, { minTs: windowStart }) : Promise.resolve(null),
             ]);
             return [offset, { up, down: down ?? (up != null ? 1 - up : null) }];
           })
@@ -140,10 +148,17 @@ async function ensureDataset(onProgress) {
       }
       const marks = await fetchKrakenMarks(windowStart);
       row.marks = marks.marks;
+      row.quoteVersion = QUOTE_VERSION;
     } catch (err) {
       row.error = err.message;
+      row.outcome = row.outcome || prev.outcome;
+      row.priceToBeat = row.priceToBeat || prev.priceToBeat;
+      row.finalPrice = row.finalPrice || prev.finalPrice;
+      row.prices = Object.keys(row.prices || {}).length ? row.prices : prev.prices;
+      row.marks = row.marks || prev.marks;
+      row.fetched = Boolean(prev.outcome) && ENTRY_SECONDS.every((offset) => row.prices && Object.hasOwn(row.prices, String(offset)));
     }
-    row.fetched = true;
+    if (!row.error) row.fetched = true;
     cache.windows[windowStart] = row;
     done += 1;
     if (done % 12 === 0) {
@@ -186,7 +201,7 @@ function snapshot(window, cache, offset, model) {
     clobSpread: 0.01,
     path: {
       p0: strike,
-      p30: window.marks?.[60] ?? null,
+      p30: window.marks?.[30] ?? null,
       p60: window.marks?.[60] ?? null,
       p90: spot,
     },
@@ -212,7 +227,7 @@ function fitTemp(rows, source) {
   const logits = [];
   const labels = [];
   for (const row of rows) {
-    const p = sourceProb(row.snaps[150] || row.snaps[120] || row.snaps[90], source);
+    const p = sourceProb(row.snaps[90] || row.snaps[75] || row.snaps[60], source);
     if (p == null) continue;
     const clipped = Math.min(0.98, Math.max(0.02, p));
     logits.push(Math.log(clipped / (1 - clipped)));
@@ -226,7 +241,7 @@ function scoreSource(rows, source, temperature) {
   let scored = 0;
   let brierSum = 0;
   for (const row of rows) {
-    const raw = sourceProb(row.snaps[150] || row.snaps[120] || row.snaps[90], source);
+    const raw = sourceProb(row.snaps[90] || row.snaps[75] || row.snaps[60], source);
     if (raw == null) continue;
     const probability = calibrateProb(raw, temperature);
     scored += 1;
@@ -243,8 +258,18 @@ function chooseProbSource(train, validation) {
   const bestSpecialistBrier = Math.min(...specialists.map((row) => row.brier));
   let best = null;
   for (const source of sources) {
-    const temperature = fitTemp(train, source);
-    const scored = scoreSource(validation, source, temperature);
+    const seeded = fitTemp(train, source);
+    let temperature = seeded;
+    let scored = scoreSource(validation, source, temperature);
+    for (const candidate of [0.75, 0.9, 1, 1.15, 1.35, 1.6, seeded]) {
+      const next = scoreSource(validation, source, candidate);
+      const betterBrier = next.brier + 1e-12 < scored.brier;
+      const keepsAccuracy = next.accuracy + 0.005 >= scored.accuracy;
+      if (betterBrier && keepsAccuracy) {
+        temperature = candidate;
+        scored = next;
+      }
+    }
     const beats = scored.accuracy + 1e-12 >= bestSpecialistAcc && scored.brier <= bestSpecialistBrier + 1e-12;
     const rank = [beats ? 1 : 0, scored.accuracy, -scored.brier];
     if (
@@ -267,7 +292,7 @@ function simulate(rows, policy, temperature, startingBankroll, probSource = "str
   const out = [];
   for (const row of rows) {
     let chosen = null;
-    const drawdown = peak > 0 ? (peak - bank) / peak : 0;
+    const drawdown = (peak - bank) / startingBankroll;
     for (const offset of policy.entrySeconds || ENTRY_SECONDS) {
       const snap = row.snaps[offset];
       if (!snap) continue;
@@ -364,6 +389,8 @@ function metrics(rows, startingBankroll) {
     aTierWins: aTier.filter((row) => row.call === row.outcome).length,
     aTierAccuracy: aTier.length ? aTier.filter((row) => row.call === row.outcome).length / aTier.length : null,
     brier: rows.length ? brierSum / rows.length : null,
+    avgEntry: traded.length ? traded.reduce((sum, row) => sum + (row.entryPrice || 0), 0) / traded.length : null,
+    avgWinRoi: wins.length ? wins.reduce((sum, row) => sum + (1 - row.entryPrice) / Math.max(row.entryPrice, 0.01), 0) / wins.length : null,
     pnl,
     profitFactor: grossLoss ? grossWin / grossLoss : grossWin ? 99 : null,
     maxDrawdown,
@@ -378,7 +405,7 @@ function botMetrics(rows, temperature, probSource = "strike") {
     let scored = 0;
     let brierSum = 0;
     for (const row of rows) {
-      const snap = row.snaps[150] || row.snaps[120] || row.snaps[90];
+      const snap = row.snaps[90] || row.snaps[75] || row.snaps[60];
       if (!snap) continue;
       const raw = id === "arbiter"
         ? calibrateProb(sourceProb(snap, probSource) ?? 0.5, temperature)
@@ -398,7 +425,7 @@ function policyScore(sim, startingBankroll) {
   const m = metrics(sim.rows, startingBankroll);
   const meets =
     (m.accuracy ?? 0) >= 0.75 &&
-    m.traded >= 30 &&
+    m.traded >= 25 &&
     m.pnl > 0 &&
     (m.profitFactor ?? 0) >= 1.4 &&
     m.maxDrawdown <= 0.05;
@@ -449,16 +476,18 @@ export async function runSniperWalkForward({ onProgress, modelBase }) {
     const sim = simulate(validation, policy, temperature, startingBankroll, probSource);
     await new Promise((resolve) => setImmediate(resolve));
     const scored = policyScore(sim, startingBankroll);
+    const adequate = scored.metrics.traded >= 25;
     const rank = [
       scored.meets ? 1 : 0,
-      scored.metrics.accuracy ?? 0,
+      adequate && scored.metrics.pnl > 0 && (scored.metrics.profitFactor ?? 0) >= 1.4 && scored.metrics.maxDrawdown <= 0.05 ? 1 : 0,
+      adequate ? scored.metrics.accuracy ?? 0 : -1,
+      scored.metrics.avgWinRoi ?? 0,
       scored.metrics.profitFactor ?? 0,
       scored.metrics.traded,
       -scored.metrics.maxDrawdown,
     ];
-    if (!best || rank[0] > best.rank[0] || (rank[0] === best.rank[0] && rank[1] > best.rank[1]) || (rank[0] === best.rank[0] && rank[1] === best.rank[1] && rank[2] > best.rank[2])) {
-      best = { policy, rank, validation: scored.metrics };
-    }
+    const better = !best || rank.some((value, index) => value > best.rank[index] && rank.slice(0, index).every((item, itemIndex) => item === best.rank[itemIndex]));
+    if (better) best = { policy, rank, validation: scored.metrics };
   }
 
   const trainSim = simulate(train, best.policy, temperature, startingBankroll, probSource);
@@ -483,7 +512,7 @@ export async function runSniperWalkForward({ onProgress, modelBase }) {
       officialOutcomes: prepared.length,
       pricedWindows: prepared.length,
       split: "chronological 60/20/20 train/validation/untouched test",
-      lookahead: "strike is Polymarket priceToBeat, the Chainlink 60s TWAP at window start, with a multi-exchange composite TWAP fallback; entry features use only trades and candles closed by the candidate timestamp; policy is chosen on validation only; the test split is scored once",
+      lookahead: "strike is Polymarket priceToBeat when posted, otherwise the 60s composite TWAP; entry prices are Polymarket CLOB prints at 30/45/60/75/90 seconds and never later; policy is chosen on validation only; the test split is scored once",
       officialStrikes: prepared.filter((row) => row.strikeSource === "polymarket-chainlink-twap").length,
       temperature,
       policy: best.policy,

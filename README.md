@@ -2,7 +2,7 @@
 
 Live paper-trading dashboard for Polymarket `btc-updown-5m-<window_start>` markets. These markets resolve from the Chainlink BTC/USD 60-second TWAP: Up if the TWAP at the end of the window is greater than or equal to the TWAP at the start.
 
-Six bots price that TWAP settlement. ChiefArbiterBot does not force a bet at 90 seconds. It watches from 90s through 225s and locks only when the sniper gates pass. Otherwise the window is marked `PASSED — COIN FLIP PROTECTED`. A locked or passed call stays immutable in SQLite. The desk stays in paper mode.
+Six bots price that TWAP settlement. ChiefArbiterBot can lock a paper entry only inside the first 90 seconds. At 01:30 it freezes as `PASSED (90s CUTOFF)` if no positive-EV setup cleared. A process that wakes after 90 seconds marks the window `PASSED — JOINED AFTER 90s CUTOFF` and does not bet. A locked or passed call stays immutable in SQLite. The desk stays in paper mode.
 
 ## Settlement strike
 
@@ -24,7 +24,7 @@ Stake uses fractional Kelly, capped at 1.0%–1.5% of bankroll, halved after two
 
 ## Walk-forward
 
-The startup backtest pulls about 7 days of official Polymarket outcomes, CLOB prices at 90/120/150/180/210/225 seconds, and multi-exchange 1-minute candles. The split is chronological: 60% train, 20% validation, 20% untouched test. Gates are tuned on validation only.
+The startup backtest pulls about 7 days of official Polymarket outcomes, CLOB prices at 30/45/60/75/90 seconds, and multi-exchange 1-minute candles. The split is chronological: 60% train, 20% validation, 20% untouched test. Gates are tuned on validation only. Entry prices are capped at 78¢.
 
 ## Run
 

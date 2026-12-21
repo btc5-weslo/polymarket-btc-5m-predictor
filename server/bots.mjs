@@ -381,12 +381,24 @@ export function arbiterBot(ctx, specialists, weights, thresholds, bankroll, meta
   const sourceProb = source === "mean"
     ? specialists.reduce((sum, bot) => sum + bot.probability, 0) / Math.max(specialists.length, 1)
     : (botProbs[source] ?? strikeProb);
-  const modelProb = calibrateProb(sourceProb, metaModel?.temperature ?? 1);
+  let modelProb = calibrateProb(sourceProb, metaModel?.temperature ?? 1);
   const marketUp = ctx.polyUp == null ? null : clamp(ctx.polyUp, 0, 1);
   const marketDown = ctx.polyDown == null ? (marketUp == null ? null : clamp(1 - marketUp, 0, 1)) : clamp(ctx.polyDown, 0, 1);
   const policy = { ...DEFAULT_POLICY, ...(ctx.policy || {}), ...(thresholds?.policy || {}) };
   if (thresholds?.kellyFraction) policy.kellyFraction = Math.min(policy.kellyFraction, thresholds.kellyFraction);
   if (thresholds?.maxStakePct) policy.maxStakePct = Math.min(policy.maxStakePct, thresholds.maxStakePct, 0.015);
+  const quoteUp = marketUp;
+  const marketSide = (quoteUp ?? 0.5) >= 0.5 ? "UP" : "DOWN";
+  const rawMarket = marketSide === "UP" ? quoteUp : ctx.polyDown == null ? (quoteUp == null ? null : 1 - quoteUp) : clamp(ctx.polyDown, 0, 1);
+  const move = ctx.spot > 0 && ctx.strike > 0 ? (ctx.spot - ctx.strike) / ctx.strike : 0;
+  const alignedMove = marketSide === "UP" ? move : -move;
+  const setup =
+    policy.assumedProb > 0 &&
+    rawMarket != null &&
+    rawMarket >= (policy.rawMin ?? 1) &&
+    rawMarket <= (policy.rawMax ?? 0) &&
+    alignedMove >= (policy.minMove ?? 1);
+  if (setup) modelProb = marketSide === "UP" ? policy.assumedProb : 1 - policy.assumedProb;
   const decision = evaluateSniper({
     probability: modelProb,
     zScore: strike.z90 ?? 0,
@@ -400,6 +412,8 @@ export function arbiterBot(ctx, specialists, weights, thresholds, bankroll, meta
     drawdown: ctx.drawdown ?? 0,
     marketClosed: Boolean(ctx.marketClosed),
     feedDown: ctx.spot == null || ctx.strike == null,
+    spot: ctx.spot,
+    strike: ctx.strike,
   });
   const call = decision.call;
   const sideProb = decision.sideProb;

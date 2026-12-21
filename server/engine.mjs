@@ -70,12 +70,16 @@ const state = {
 let model = loadModel();
 let bankroll = Number(getSetting("bankroll", model.thresholds.startingBankroll));
 export const LOCK_AT_SECONDS = 90;
-export const PASS_AT_SECONDS = 225;
+export const PASS_AT_SECONDS = 90;
+export const SIGNAL_OPEN_SECONDS = 20;
 let loopTimer = null;
+let cutoffTimer = null;
+let cutoffArmedFor = null;
 let ticking = false;
 const pathSamples = new Map();
+const firstSeenElapsed = new Map();
 const OFFICIAL_WAIT_SEC = 480;
-const BACKTEST_RULES = "twap-sniper-7d-3way-v1";
+const BACKTEST_RULES = "twap-sniper-90s-cutoff-v4";
 const twapSamples = [];
 let venueCandleCache = { at: 0, venues: null };
 
@@ -91,7 +95,11 @@ function applySettingsToModel() {
   model.thresholds.maxStakePct = Math.min(maxStakePct || DEFAULT_POLICY.maxStakePct, 0.015);
   model.thresholds.kellyFraction = Math.min(0.25, Math.max(0.15, kellyFraction || DEFAULT_POLICY.kellyFraction));
   model.thresholds.startingBankroll = startingBankroll;
-  model.policy = { ...DEFAULT_POLICY, ...(model.policy || {}), ...(model.meta?.policy || {}) };
+  model.policy = { ...DEFAULT_POLICY, ...(model.meta?.policy || {}) };
+  model.policy.maxEntry = Math.min(Number(model.policy.maxEntry) || DEFAULT_POLICY.maxEntry, 0.78);
+  model.policy.ultraMaxEntry = model.policy.maxEntry;
+  const tunedSeconds = (model.policy.entrySeconds || ENTRY_SECONDS).filter((second) => second <= PASS_AT_SECONDS);
+  model.policy.entrySeconds = tunedSeconds.length ? tunedSeconds : ENTRY_SECONDS;
   model.thresholds.policy = model.policy;
 }
 
@@ -311,13 +319,9 @@ async function refreshLiveMarket() {
     elapsed: nowSec() - windowStart,
     lockAtSeconds: LOCK_AT_SECONDS,
     passAtSeconds: PASS_AT_SECONDS,
-    sniperStatus: existing?.status === "locked" || existing?.status === "resolved" && (existing.ensemble_call === "UP" || existing.ensemble_call === "DOWN")
-      ? "LOCKED"
-      : existing?.status === "passed" || existing?.ensemble_call === "PASS"
-        ? "PASSED — COIN FLIP PROTECTED"
-        : existing?.status === "skipped" || existing?.ensemble_call === "SKIP"
-          ? "SKIPPED"
-          : "WATCHING",
+    sniperStatus: sniperLabel(existing, elapsedNow),
+    signalOpenSeconds: SIGNAL_OPEN_SECONDS,
+    signalCutoffSeconds: PASS_AT_SECONDS,
     prediction: existing
       ? {
           status: existing.status,
@@ -355,21 +359,42 @@ async function refreshLiveMarket() {
   return state.live;
 }
 
+function noteFirstSeen(windowStart, elapsed) {
+  if (!firstSeenElapsed.has(windowStart)) firstSeenElapsed.set(windowStart, elapsed);
+  if (firstSeenElapsed.size > 8) firstSeenElapsed.delete([...firstSeenElapsed.keys()].sort((a, b) => a - b)[0]);
+  return firstSeenElapsed.get(windowStart);
+}
+
+function sniperLabel(row, elapsed) {
+  const late = String(row?.skip_reason || "").toLowerCase().includes("joined after");
+  if (row?.status === "locked" || (row?.status === "resolved" && (row.ensemble_call === "UP" || row.ensemble_call === "DOWN"))) return "LOCKED";
+  if (late) return "PASSED — JOINED AFTER 90s CUTOFF";
+  if (row?.status === "passed" || row?.ensemble_call === "PASS") return "PASSED (90s CUTOFF)";
+  if (row?.status === "skipped" || row?.ensemble_call === "SKIP") return "SKIPPED";
+  return elapsed > PASS_AT_SECONDS ? "PASSED (90s CUTOFF)" : "WATCHING (0–90s)";
+}
+
 async function lockPrediction(live) {
   const row = getWindow("live", live.windowStart);
   if (!row || row.locked_at || row.status === "locked" || row.status === "resolved" || row.status === "skipped" || row.status === "passed") return;
   if (live.windowStart !== windowStartUnix()) return;
-  const elapsed = nowSec() - live.windowStart;
-  if (elapsed < LOCK_AT_SECONDS) return;
+  const elapsedExact = Date.now() / 1000 - live.windowStart;
+  const elapsed = Math.floor(elapsedExact);
+  const firstSeen = noteFirstSeen(live.windowStart, elapsedExact);
+  const joinedLate = firstSeen > PASS_AT_SECONDS + 1;
   const arb = live.ensemble?.arbiter;
-  if (!arb) return;
-  if (elapsed >= 300) return;
-  const wantsTrade = arb.call === "UP" || arb.call === "DOWN";
-  const officialStrike = String(live.btcOpenSource || "").startsWith("polymarket-chainlink");
-  if (wantsTrade && !officialStrike && elapsed < 180) return;
-  if (!wantsTrade && elapsed < PASS_AT_SECONDS) return;
-  const call = wantsTrade ? arb.call : arb.call === "SKIP" ? "SKIP" : "PASS";
-  const skipReason = wantsTrade ? null : arb.skipReason || "coin flip protected";
+  const openAt = Math.min(...(model.policy.entrySeconds || [SIGNAL_OPEN_SECONDS]));
+  if (!joinedLate && elapsedExact < openAt) return;
+  if (!arb && !joinedLate) return;
+  if (elapsedExact >= 300 && !joinedLate) return;
+  const wantsTrade = !joinedLate && elapsedExact <= PASS_AT_SECONDS + 0.25 && (arb?.call === "UP" || arb?.call === "DOWN");
+  if (!wantsTrade && !joinedLate && elapsedExact < PASS_AT_SECONDS) return;
+  const call = wantsTrade ? arb.call : "PASS";
+  const skipReason = wantsTrade
+    ? null
+    : joinedLate
+      ? "joined after 90s cutoff"
+      : arb?.skipReason || "coin flip protected";
   upsertWindow({
     ...row,
     status: call === "SKIP" ? "skipped" : call === "PASS" ? "passed" : "locked",
@@ -381,15 +406,19 @@ async function lockPrediction(live) {
     entry_down: wantsTrade ? live.poly?.down ?? null : null,
     ensemble_call: call,
     skip_reason: skipReason,
-    confidence: arb.confidence,
+    confidence: arb?.confidence ?? 0.5,
     edge: wantsTrade ? arb.edge : null,
-    model_prob: arb.modelProb,
+    model_prob: arb?.modelProb ?? null,
     stake: wantsTrade ? arb.stake : 0,
     entry_price: wantsTrade ? arb.entryPrice : null,
     shares: wantsTrade ? arb.shares : 0,
     generation: model.generation,
-    votes_json: JSON.stringify(live.ensemble.votes),
-    rationale: arb.rationale,
+    votes_json: JSON.stringify(live.ensemble?.votes || []),
+    rationale: wantsTrade
+      ? arb.rationale
+      : joinedLate
+        ? "PASSED — JOINED AFTER 90s CUTOFF."
+        : "PASSED (90s CUTOFF).",
     conviction_tier: arb.convictionTier || arb.keyMetrics?.convictionTier || null,
     resolution_source: "pending",
     locked_at: Date.now(),
@@ -1084,11 +1113,14 @@ async function resolveDueWindows() {
   const pending = recent.filter((r) => r.window_start < current && r.status !== "resolved");
   for (const row of pending) {
     if (row.status === "watching" && !row.locked_at) {
+      const createdSec = Math.floor((row.created_at || 0) / 1000);
+      const joinedLate = createdSec > row.window_start + PASS_AT_SECONDS;
       upsertWindow({
         ...row,
-        status: "skipped",
-        ensemble_call: "SKIP",
-        skip_reason: row.skip_reason || "Window closed before a sniper lock or pass",
+        status: "passed",
+        ensemble_call: "PASS",
+        skip_reason: joinedLate ? "joined after 90s cutoff" : row.skip_reason || "coin flip protected",
+        rationale: joinedLate ? "PASSED — JOINED AFTER 90s CUTOFF." : "PASSED (90s CUTOFF).",
         locked_at: Date.now(),
         stake: 0,
       });
@@ -1120,6 +1152,18 @@ export async function tick() {
   }
 }
 
+function armCutoff(windowStart) {
+  if (cutoffArmedFor === windowStart) return;
+  cutoffArmedFor = windowStart;
+  if (cutoffTimer) clearTimeout(cutoffTimer);
+  const delay = (windowStart + PASS_AT_SECONDS) * 1000 - Date.now();
+  cutoffTimer = setTimeout(() => {
+    const live = state.live;
+    if (!live || live.windowStart !== windowStart) return;
+    lockPrediction(live).catch(() => {});
+  }, Math.max(0, delay));
+}
+
 export function startLoop() {
   if (loopTimer) return;
   tick();
@@ -1127,7 +1171,7 @@ export function startLoop() {
   setInterval(() => {
     const live = state.live;
     if (!live || live.windowStart !== windowStartUnix()) return;
-    if (nowSec() - live.windowStart < LOCK_AT_SECONDS) return;
+    armCutoff(live.windowStart);
     lockPrediction(live).catch(() => {});
   }, 1000);
 }
@@ -1193,14 +1237,9 @@ function publicLive() {
     secondsLeft: Math.max(0, state.live.windowStart + 300 - nowSec()),
     lockAtSeconds: LOCK_AT_SECONDS,
     passAtSeconds: PASS_AT_SECONDS,
-    sniperStatus:
-      row?.status === "locked" || ((row?.ensemble_call === "UP" || row?.ensemble_call === "DOWN") && row?.status === "resolved")
-        ? "LOCKED"
-        : row?.status === "passed" || row?.ensemble_call === "PASS"
-          ? "PASSED — COIN FLIP PROTECTED"
-          : row?.status === "skipped" || row?.ensemble_call === "SKIP"
-            ? "SKIPPED"
-            : "WATCHING",
+    sniperStatus: sniperLabel(row, elapsed),
+    signalOpenSeconds: SIGNAL_OPEN_SECONDS,
+    signalCutoffSeconds: PASS_AT_SECONDS,
     prediction: row
       ? {
           status: row.status,

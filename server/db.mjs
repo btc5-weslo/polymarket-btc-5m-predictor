@@ -194,7 +194,7 @@ const DEFAULT_THRESHOLDS = {
   minStake: 1,
   minProbeUsd: 10,
   minProbePct: 0.001,
-  entrySeconds: 225,
+  entrySeconds: 90,
   startingBankroll: 10000,
 };
 
